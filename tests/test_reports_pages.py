@@ -320,14 +320,18 @@ def test_bad_query_strings_are_400(app, path):
     assert _get(app, path)[0] == 400
 
 
-def test_the_two_settings_are_dashboard_writable(app, books):
+def test_forecast_settings_are_dashboard_writable(app, books):
     key = reports.detected_paychecks(books, TODAY)["sources"][0]["key"]
     status, d = _post(app, "/api/settings", {"reports_paychecks": {key: "add"}})
     assert status == 200 and d["reports_paychecks"] == {key: "add"}
     status, d = _post(app, "/api/settings", {"reports_forecast_accounts": ["acc_chk", "acc_sav", "acc_loan"]})
     assert status == 200 and d["reports_forecast_accounts"] == ["acc_chk", "acc_sav"]
     assert d["reports_accounts_dropped"] == ["acc_loan"]
-    assert api.SETTING_KEYS[-2:] == ("reports_paychecks", "reports_forecast_accounts")
+    status, d = _post(app, "/api/settings", {"reports_paycheck_overrides": {key: False}})
+    assert status == 200 and d["reports_paycheck_overrides"] == {key: False}
+    planned = {"label": "Test inflow", "date": "2026-11-20", "amount": "15.00", "account_id": "acc_chk"}
+    status, d = _post(app, "/api/settings", {"reports_planned_inflows": [planned]})
+    assert status == 200 and d["reports_planned_inflows"][0]["amount"] == 15.0
     status, d = _post(app, "/api/settings", {"reports_paychecks": {key: " add"}})
     assert status == 400 and d["field"] == "reports_paychecks"
     status, d = _post(app, "/api/settings", {"reports_forecast_accounts": ["a"] * (reports.MAX_FORECAST_ACCOUNTS + 1)})

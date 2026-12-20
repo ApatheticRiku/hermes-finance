@@ -1461,13 +1461,14 @@ REPORTS_FORECAST_EPILOG = """The Reports Forecast page's numbers: the next N day
 first; savings only when ticked in), using the bank's available balance. Loans, cards and investments are out, and an
 account in another currency is its own line, never added. Bills expected in the window are events (a late bill is one
 charge today, then the cycles in the window); a detected paycheck (three or more deposits on a steady cadence) is only
-listed until the owner adds it (one answer per source, bound to its account and currency). Everyday spending is one
+listed until the owner adds it or selects the merchant as a paycheck. One-off planned inflows count on their entered
+date. Forecast income is bound to its account and currency. Everyday spending is one
 daily rate from the last three complete months (fixed bills and recurring charges left out); the two named lines give
 its end balances.
 
 JSON: {today, horizon: {days, start, end}, currency, accounts: [...], opening: {balance, as_of, stale_days, stale,
        accounts: [...]}, everyday: {start, end, days, total, rate, lower, higher, coverage, history_from, excluded},
-       events: [{date, label, kind: bill|subscription|paycheck, amount, category, variable, source, confirmed, overdue}],
+       events: [{date, label, kind: bill|subscription|paycheck|planned_inflow, amount, category, variable, source, confirmed, overdue}],
        paychecks: {detected: [{key, key_label, label, amount, cadence, cadence_label, last_date, next_expected,
                                 anchor_day?, days_until, count, account_id, answer}], included: [...],
                    excluded_by_account: [{key, label, amount, cadence, cadence_label, last_date, account_id,

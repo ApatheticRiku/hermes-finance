@@ -680,7 +680,16 @@ The Reports pages are drawn from one module, `src/hermes_finance/reports.py`, on
   detection (`insights.recurring`), and is only listed until the owner answers it — one answer per source, `add` /
   `omit`, kept in the `reports_paychecks` setting under a key bound to its account and currency
   (`account_id|currency|description`), so an Add never follows a same-named source on another account — and only
-  `add` puts it in the line. Everyday spending is
+  `add` puts it in the line. A regular series can still be suggested when an unusually large payment shares its
+  merchant. Under **Manage inflows**, select a merchant and account to use it as a paycheck, and leave **Exclude
+  outliers** on to estimate regular pay without exceptional deposits. The forecast still needs enough history to
+  infer a cadence; choosing a merchant does not change any transaction. Use **Add planned inflow** for a one-off
+  deposit: enter its label, date, positive amount and cash account. The inflow counts once, if its account is selected
+  and the date is in the window. When the deposit posts, use **Match to deposit** and confirm a transaction in the
+  same account and currency. The plan stays visible with the expected and actual deposit, but stops contributing to
+  the forecast. A deposit can fulfill only one plan. Choose **Unmatch** to undo a link; the bank transaction is never
+  changed. If an imported deposit disappears after a correction, the link is flagged for review rather than silently
+  putting the plan back in the forecast. Everyday spending is
   one daily rate from the last three complete months, leaving out fixed bill categories and recurring bills (they are
   drawn as their own events); it is drawn three ways: **Expected**, **Lower everyday spending** and **Higher
   everyday spending**, each a daily path with its end balance. They are scenarios, never a confidence interval; no

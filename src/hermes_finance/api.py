@@ -779,7 +779,8 @@ def category_groups(conn: sqlite3.Connection, params: dict[str, str] | None = No
 # (TASK-15) is the Custom net worth's selection, the accounts it leaves out (insights.networth_excluded).
 # excluded_accounts is the separate account policy: the accounts left out of every read (db.account_policy_sql).
 SETTING_KEYS = ("chart_excluded_categories", "networth_excluded", "excluded_accounts",
-                "reports_paychecks", "reports_forecast_accounts")   # 0.5 B2: the Reports pages' two answers
+                "reports_paychecks", "reports_forecast_accounts", reports.PAYCHECK_OVERRIDES_SETTING,
+                reports.PLANNED_INFLOWS_SETTING)
 MAX_EXCLUDED = 50
 
 
@@ -798,6 +799,8 @@ def settings(conn: sqlite3.Connection, params: dict[str, str] | None = None, tod
             "excluded_accounts": insights.excluded_accounts(conn),
             "reports_paychecks": reports.paycheck_answers(conn),          # 0.5 B2: one answer per paycheck source
             "reports_forecast_accounts": reports.forecast_account_choice(conn),   # None: the checking defaults
+            reports.PAYCHECK_OVERRIDES_SETTING: reports.paycheck_overrides(conn),
+            reports.PLANNED_INFLOWS_SETTING: reports.planned_inflows(conn),
             "mcp": mcp_settings(conn),
             "prefs": prefs.public(conn)}   # TASK-18: the Settings page's values (sync & alerts, region, ...)
 
@@ -836,10 +839,11 @@ def _chart_setting(conn: sqlite3.Connection, value: Any) -> list[str]:
     return out
 
 
-def save_settings(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str, Any]:
+def save_settings(conn: sqlite3.Connection, data: dict[str, Any], *, today: date | None = None) -> dict[str, Any]:
     """{"chart_excluded_categories": [category, ...], "networth_excluded": [account id, ...],
     "excluded_accounts": [account id, ...], "reports_paychecks": {source key: "add" | "omit"},
-    "reports_forecast_accounts": [account id, ...]}, any one or more.
+    "reports_forecast_accounts": [account id, ...], "reports_paycheck_overrides": {source key: bool},
+    "reports_planned_inflows": [{id?, label, date, amount, account_id, matched_transaction_id?}, ...]}, any one or more.
     networth_excluded: the accounts the Custom net worth leaves out, as `finance networth --json` shows their ids (a
     Plaid account_id, or "manual:<id>"). An id that isn't a current account (unknown, archived, a removed bank's) is
     dropped, and the answer says so in `note` (with `dropped`); the rest is saved.
@@ -851,10 +855,8 @@ def save_settings(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str, A
     unknown = sorted(set(data) - set(SETTING_KEYS))
     if unknown:
         raise ApiError(f"unknown setting {unknown[0]!r}")
-    if not any(k in data for k in SETTING_KEYS):
-        raise ApiError("a setting is required: chart_excluded_categories (a list of category names), "
-                       "networth_excluded, excluded_accounts, reports_paychecks or reports_forecast_accounts",
-                       field="chart_excluded_categories")
+    if not data:
+        raise ApiError("a setting is required: " + ", ".join(SETTING_KEYS), field="chart_excluded_categories")
     chart = _chart_setting(conn, data["chart_excluded_categories"]) if "chart_excluded_categories" in data else None
     ids = data.get("networth_excluded")
     if "networth_excluded" in data:
@@ -884,6 +886,14 @@ def save_settings(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str, A
         if len(account_ids) > reports.MAX_FORECAST_ACCOUNTS:
             raise ApiError(f"reports_forecast_accounts takes at most {reports.MAX_FORECAST_ACCOUNTS} ids",
                            field="reports_forecast_accounts")
+    forecast_inputs = {}
+    for key, clean in ((reports.PAYCHECK_OVERRIDES_SETTING, reports.clean_paycheck_overrides),
+                       (reports.PLANNED_INFLOWS_SETTING, lambda value: reports.clean_planned_inflows(conn, value, today or date.today()))):
+        if key in data:
+            try:
+                forecast_inputs[key] = clean(data[key])
+            except reports.ReportError as e:
+                raise ApiError(str(e), field=key) from None
     if chart is not None:  # everything is validated by now: all are saved, or (a 400 above) none
         with conn:
             conn.execute("INSERT INTO settings (key, value, updated_at) VALUES ('chart_excluded_categories', ?, ?) "
@@ -900,6 +910,8 @@ def save_settings(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str, A
     account_dropped: list[str] = []
     if "reports_forecast_accounts" in data:
         account_dropped = reports.save_forecast_accounts(conn, account_ids)["dropped"]
+    for key, value in forecast_inputs.items():
+        reports._write_setting(conn, key, json.dumps(value))
     out = settings(conn)
     if account_dropped:
         out["reports_accounts_dropped"] = account_dropped
@@ -913,9 +925,9 @@ def save_settings(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str, A
     return out
 
 
-def save_settings_for_owner(conn: sqlite3.Connection, data: dict[str, Any], owner: str | None) -> dict[str, Any]:
+def save_settings_for_owner(conn: sqlite3.Connection, data: dict[str, Any], owner: str | None, today: date) -> dict[str, Any]:
     """Save legacy browser Settings, then scope its pending summary to the admitted request owner."""
-    out = save_settings(conn, data)
+    out = save_settings(conn, data, today=today)
     out["mcp"] = mcp_state.summary_for_owner(conn, owner)
     return out
 

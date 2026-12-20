@@ -175,7 +175,10 @@ def test_spending_is_one_answer_on_every_surface(books, ro, app, capsys, p):
 def test_forecast_is_one_answer_on_every_surface(books, ro, app, capsys, days):
     ref = reads.forecast_report(ro, TODAY, days)
     page = _get(app, "/api/reports/forecast", days=days)
-    same({k: v for k, v in page.items() if k not in ("view", "account_options")}, ref, f"/api/reports/forecast {days}")
+    for key in ("view", "account_options", "planned_inflows"):
+        page.pop(key)
+    page["paychecks"].pop("sources")
+    same(page, ref, f"/api/reports/forecast {days}")
     same(_tool(books, "finance_reports_forecast", {"days": days}), ref, f"tool forecast {days}")
     same(_cli(capsys, "reports-forecast", {"days": days}), ref, f"cli forecast {days}")
     # the lines end where the headline says, and the bills in it are the ones the Overview lists

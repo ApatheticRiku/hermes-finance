@@ -18,7 +18,7 @@ import pytest
 
 import demo_data
 from cdp import Chrome, Server, find_chrome, tap
-from hermes_finance import db, insights, reports
+from hermes_finance import api, db, insights, reports
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import audit_layout  # noqa: E402  (the layout gate's own checks, run against a short-history DB)
@@ -467,6 +467,246 @@ def test_answering_a_paycheck_keeps_answers_for_sources_not_detected(tmp_path):
             assert b.js(f"document.querySelector({json.dumps(sel)}) === null")   # answered: the card is gone
             assert "Paycheck needs confirmation" not in b.js(f"{income}.innerText")
             assert amount(b.js(f"{income}.querySelector('.big').textContent")) > 0
+            assert b.problems() == [], b.problems()
+    finally:
+        server.close()
+
+
+# Component: Forecast inflow management
+def test_forecast_planned_inflow_can_be_added_edited_and_deleted(tmp_path):
+    path = tmp_path / "planned.sqlite"
+    with db.connect(path) as conn:
+        demo_data.build(conn, today=TODAY)
+        ledger_count = conn.execute("SELECT count(*) FROM transactions").fetchone()[0]
+    conn.close()
+    server = Server(path, today=TODAY)
+    try:
+        with Chrome() as b:
+            b.pin_clock(TODAY)
+            b.size(360, 844, mobile=True)
+            b.goto(f"{server.url}/#/reports?view=forecast")
+            b.settled()
+            assert b.js("document.querySelector('.rp-inflow-manager > summary')?.textContent") == "Manage inflows"
+            tap(b, ".rp-inflow-manager > summary")
+            tap(b, ".rp-plan-add")
+            assert b.js("document.activeElement.name") == "label"
+            assert b.js("[...document.querySelectorAll('.rp-plan-form label')].every(l => l.control)")
+            tap(b, ".rp-plan-form button[type=submit]")
+            assert b.js("document.activeElement.name") == "label"
+            assert b.js("document.querySelector('.rp-plan-form input[name=label]:invalid').getAttribute('aria-describedby')") == "rp-inflow-error"
+            assert b.js("document.querySelector('.rp-plan-form [role=alert]').textContent")
+            for theme in ("light", "dark"):
+                b.js(f"document.documentElement.dataset.theme = {json.dumps(theme)}")
+                assert b.js("document.documentElement.scrollWidth <= innerWidth + 1")
+                assert b.js("""[...document.querySelectorAll('.rp-plan-form .inp, .rp-plan-form button')].every((el) => {
+                  const r = el.getBoundingClientRect();
+                  return r.width >= 44 && r.height >= 44 && r.left >= 0 && r.right <= innerWidth;
+                })""")
+            b.js("""(() => {
+              const form = document.querySelector('.rp-plan-form');
+              Object.assign(form.elements.label, {value: 'Workshop refund'});
+              Object.assign(form.elements.date, {value: '2026-11-20'});
+              Object.assign(form.elements.amount, {value: '127.43'});
+              Object.assign(form.elements.account_id, {value: 'acc_nova_chk'});
+            })()""")
+            assert b.js("document.querySelector('.rp-lists .rp-event-planned') === null")
+            tap(b, ".rp-plan-form button[type=submit]")
+            assert b.until("document.querySelector('.rp-event-planned')?.textContent.includes('Workshop refund')")
+            assert "Planned" in b.js("document.querySelector('.rp-event-planned').textContent")
+            assert "$127.43" in b.js("document.querySelector('.rp-event-planned').textContent")
+            saved, = server.api("/api/settings")["reports_planned_inflows"]
+
+            tap(b, ".rp-plan-edit")
+            assert b.js("document.querySelector('.rp-plan-form input[name=label]').value") == "Workshop refund"
+            b.js("document.querySelector('.rp-plan-form input[name=amount]').value = '206409.56'")
+            tap(b, ".rp-plan-form button[type=submit]")
+            assert b.until("document.querySelector('.rp-event-planned')?.textContent.includes('$206,409.56')")
+            assert b.js("document.querySelectorAll('.rp-fsvg .rp-gl').length <= 12")
+            assert outside_viewbox(b, ".rp-fsvg") == []
+            edited, = server.api("/api/settings")["reports_planned_inflows"]
+            assert edited["id"] == saved["id"]
+
+            account = next(a["account_id"] for a in server.api("/api/reports/forecast")["account_options"]["accounts"]
+                           if not a["ticked"])
+            tap(b, ".rp-plan-edit")
+            b.js(f"document.querySelector('.rp-plan-form select[name=account_id]').value = {json.dumps(account)}")
+            tap(b, ".rp-plan-form button[type=submit]")
+            assert b.until("document.querySelector('.rp-inflow-rows').textContent.includes('Account not in this line')")
+            assert not b.js("document.querySelector('.rp-event-planned') !== null")
+            assert server.api("/api/settings")["reports_planned_inflows"][0]["account_id"] == account
+
+            tap(b, ".rp-plan-edit")
+            tap(b, ".rp-plan-delete")
+            assert b.until("document.querySelector('.rp-inflow-manager[open] .rp-plan-add') && "
+                           "!document.querySelector('.rp-event-planned')")
+            assert server.api("/api/settings")["reports_planned_inflows"] == []
+            assert b.js("document.documentElement.scrollWidth <= innerWidth + 1")
+            assert b.problems() == [], b.problems()
+        with db.connect(path) as conn:
+            assert conn.execute("SELECT count(*) FROM transactions").fetchone()[0] == ledger_count
+        conn.close()
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("width", [1440, 360])
+def test_forecast_manual_deposit_match_comparison_and_undo(tmp_path, width):
+    path = tmp_path / "matched-inflow.sqlite"
+    deposit_id = "example-refund"
+    plan = {"label": "Workshop refund", "date": "2026-11-20", "amount": 127.43, "account_id": "acc_nova_chk"}
+    with db.connect(path) as conn:
+        demo_data.build(conn, today=TODAY)
+        first, second = api.save_settings(conn, {"reports_planned_inflows": [plan, plan | {"label": "Other refund"}]})[
+            "reports_planned_inflows"]
+        conn.execute("""INSERT INTO transactions (transaction_id, account_id, item_id, date, name, amount,
+                          iso_currency, pfc_primary, pfc_detailed, first_seen_at, updated_at)
+                        VALUES (?, 'acc_nova_chk', 'demo_nova', '2026-11-14', 'Example refund',
+                                -120.25, 'USD', 'INCOME', 'INCOME_OTHER_INCOME', '2026-11-14', '2026-11-14')""", (deposit_id,))
+        ledger = [tuple(r) for r in conn.execute("SELECT * FROM transactions ORDER BY transaction_id")]
+    conn.close()
+    server = Server(path, today=TODAY)
+    first_match = f"#rp-plan-match-{first['id']}"
+    second_match = f"#rp-plan-match-{second['id']}"
+    first_unmatch = f"#rp-plan-unmatch-{first['id']}"
+    first_edit = f"#rp-plan-edit-{first['id']}"
+    picker = ".rp-plan-match-form select"
+    confirm = ".rp-plan-match-form button[type=submit]"
+    first_row = f".rp-inflow-rows > li:has({first_unmatch})"
+    projected = "[...document.querySelectorAll('.rp-event-planned')].some(e => e.textContent.includes('Workshop refund'))"
+
+    def settings():
+        return server.api("/api/settings")["reports_planned_inflows"]
+
+    try:
+        with Chrome() as b:
+            b.pin_clock(TODAY)
+            b.size(width, 900, mobile=width < 1024)
+            url = f"{server.url}/#/reports?view=forecast"
+            b.goto(url)
+            assert b.until(projected)
+            tap(b, ".rp-inflow-manager > summary")
+            assert b.js(f"document.querySelector('{first_match}')?.getAttribute('aria-label')?.startsWith('Match Workshop refund')"), (
+                'The planned row needs a Match action with its inflow name')
+            tap(b, first_match)
+            assert b.until(f"document.querySelector('{picker} option[value={deposit_id}]') !== null")
+            assert b.js(f"document.querySelector('{picker}').value") == ""
+            assert b.js(f"document.querySelector('{confirm}').disabled")
+            assert b.js("document.activeElement.textContent") == "Match to deposit"
+            if width >= 1024:
+                for event in ("keyDown", "keyUp"):
+                    b.call("Input.dispatchKeyEvent", type=event, key="Tab", code="Tab", windowsVirtualKeyCode=9)
+                assert b.js(f"document.activeElement.matches('{picker}')")
+            assert not settings()[0].get("matched_transaction_id")
+            b.js(f"""(() => {{
+              const select = document.querySelector('{picker}');
+              select.value = '{deposit_id}';
+              select.dispatchEvent(new Event('change', {{bubbles: true}}));
+            }})()""")
+            assert b.js("document.querySelector('.rp-plan-match-form').innerText.includes('Example refund')")
+            assert not b.js(f"document.querySelector('{confirm}').disabled")
+            assert not settings()[0].get("matched_transaction_id")
+            assert b.js(projected)
+            if width < 1024:
+                for theme in ("light", "dark"):
+                    b.js(f"document.documentElement.dataset.theme = '{theme}'")
+                    assert b.js("""[...document.querySelectorAll('.rp-plan-match-form .inp, .rp-plan-match-form button:not([hidden])')]
+                      .every(el => { const r = el.getBoundingClientRect();
+                        return r.width >= 44 && r.height >= 44 && r.left >= 0 && r.right <= innerWidth; })""")
+                    assert b.js("document.documentElement.scrollWidth <= innerWidth + 1")
+            if os.environ.get("REPORTS_SHOTS"):
+                SHOTS.mkdir(parents=True, exist_ok=True)
+                b.js("document.querySelector('.rp-plan-match-form').scrollIntoView({block: 'center', behavior: 'instant'})")
+                b.screenshot(SHOTS / f"reports-inflow-match-{width}.png")
+            tap(b, confirm)
+            assert b.until(f"document.activeElement.matches('{first_unmatch}')")
+            received = b.js(f"document.querySelector('{first_row}').innerText")
+            assert all(text in received for text in (
+                "Received", "Expected", "Actual", "Nov 20", "Nov 14", "$127.43", "$120.25", "Example refund"))
+            if os.environ.get("REPORTS_SHOTS"):
+                b.js(f"document.querySelector('{first_row}').scrollIntoView({{block: 'center', behavior: 'instant'}})")
+                b.screenshot(SHOTS / f"reports-inflow-received-{width}.png")
+            assert not b.js(projected)
+            assert settings()[0]["matched_transaction_id"] == deposit_id
+
+            tap(b, first_edit)
+            tap(b, ".rp-plan-form button[type=submit]")
+            assert b.until("!document.querySelector('.rp-plan-form')")
+            assert settings()[0]["matched_transaction_id"] == deposit_id
+            tap(b, second_match)
+            assert b.until(f"document.querySelector('{picker}:not(:disabled)') || "
+                           "document.querySelector('.rp-plan-match-form [role=status]')?.innerText.includes('No posted deposits')")
+            assert not b.js(f"document.querySelector('{picker} option[value={deposit_id}]') !== null")
+            tap(b, ".rp-plan-match-form .rp-inflow-actions button.ghost")
+            assert b.js(f"document.activeElement.matches('{second_match}')")
+
+            if width < 1024:
+                # A removed ledger transaction leaves a reviewable saved link, not a fabricated actual amount.
+                with db.connect(path) as conn:
+                    conn.execute("UPDATE transactions SET removed=1 WHERE transaction_id=?", (deposit_id,))
+                conn.close()
+                b.call("Page.reload", ignoreCache=True)
+                assert b.until(f"document.querySelector('{first_row} .rp-plan-state')?.textContent.includes('Needs review')")
+                tap(b, ".rp-inflow-manager > summary")
+                text = b.js(f"document.querySelector('{first_row}').innerText")
+                assert 'Needs review' in text and 'Deposit unavailable' in text and '$120.25' not in text
+                assert not b.js(projected)
+            tap(b, first_unmatch)
+            assert settings()[0]["matched_transaction_id"] == deposit_id
+            tap(b, ".rp-plan-unmatch-form button[type=submit]")
+            assert b.until(f"document.activeElement.matches('{first_match}')")
+            assert not settings()[0].get("matched_transaction_id")
+            assert b.js(projected)
+            assert b.problems() == [], b.problems()
+        with db.connect(path) as conn:
+            if width < 1024:
+                conn.execute("UPDATE transactions SET removed=0 WHERE transaction_id=?", (deposit_id,))
+            assert [tuple(r) for r in conn.execute("SELECT * FROM transactions ORDER BY transaction_id")] == ledger
+        conn.close()
+    finally:
+        server.close()
+
+
+def test_forecast_paycheck_override_saves_the_outlier_choice_and_can_be_removed(tmp_path):
+    path = tmp_path / "paycheck-override.sqlite"
+    with db.connect(path) as conn:
+        demo_data.build(conn, today=TODAY)
+        for i, day in enumerate(("2026-10-25", "2026-11-08")):
+            conn.execute("""INSERT INTO transactions (transaction_id, account_id, item_id, date, name, merchant_name,
+                              amount, iso_currency, pfc_primary, pfc_detailed, first_seen_at, updated_at)
+                            VALUES (?, 'acc_nova_chk', 'demo_nova', ?, 'Example Workshop', 'Example Workshop',
+                                    -473.87, 'USD', 'INCOME', 'INCOME_WAGES', ?, ?)""",
+                         (f"manual-inflow-{i}", day, day, day))
+    conn.close()
+    key = "acc_nova_chk|USD|example workshop"
+    server = Server(path, today=TODAY)
+    try:
+        with Chrome() as b:
+            b.pin_clock(TODAY)
+            b.size(1440, 900)
+            b.goto(f"{server.url}/#/reports?view=forecast")
+            b.settled()
+            assert b.js("document.querySelector('.rp-inflow-manager > summary') !== null")
+            tap(b, ".rp-inflow-manager > summary")
+            tap(b, ".rp-pay-add")
+            b.js(f"document.querySelector('.rp-pay-form select').value = {json.dumps(key)}")
+            assert b.js("document.querySelector('.rp-pay-form input[type=checkbox]').checked")
+            assert server.api("/api/settings")["reports_paycheck_overrides"] == {}
+            tap(b, ".rp-pay-form button[type=submit]")
+            assert b.until("document.querySelector('.rp-pay-edit') !== null")
+            assert server.api("/api/settings")["reports_paycheck_overrides"] == {key: True}
+            assert "Not enough history to project" in b.js("document.querySelector('.rp-inflow-manager[open]').innerText")
+            assert b.js("document.querySelector('.rp-lists').innerText.includes('Example Workshop')") is False
+
+            tap(b, ".rp-pay-edit")
+            tap(b, ".rp-pay-form input[type=checkbox]")
+            tap(b, ".rp-pay-form button[type=submit]")
+            assert b.until("document.querySelector('.rp-pay-form') === null")
+            assert server.api("/api/settings")["reports_paycheck_overrides"] == {key: False}
+            tap(b, ".rp-pay-edit")
+            assert b.js("document.querySelector('.rp-pay-form input[type=checkbox]').checked") is False
+            tap(b, ".rp-pay-remove")
+            assert b.until("document.querySelector('.rp-inflow-manager[open] .rp-pay-add') && !document.querySelector('.rp-pay-edit')")
+            assert server.api("/api/settings")["reports_paycheck_overrides"] == {}
             assert b.problems() == [], b.problems()
     finally:
         server.close()

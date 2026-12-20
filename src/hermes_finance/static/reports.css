@@ -145,6 +145,69 @@ a.rp-fr:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; bord
 .rp-lists .li > .grow > b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rp-lists .li > .grow > span { color: var(--dim); font-size: 13px; white-space: nowrap; }
 
+/* Component: Forecast inflow management. Keep the closed card to a single reachable summary. */
+.rp-body .rp-inflow-manager { padding-block: 5px; }
+.rp-inflow-manager > summary { display: flex; align-items: center; gap: 8px; min-height: 44px; cursor: pointer;
+  list-style: none; font-weight: 700; }
+.rp-inflow-manager > summary::-webkit-details-marker { display: none; }
+.rp-inflow-manager > summary .hi { display: grid; place-items: center; flex: none; width: 32px; height: 32px;
+  border-radius: 10px; background: rgba(var(--rgb), .15); color: var(--ok); }
+.rp-inflow-manager > summary .hi > svg { width: 18px; height: 18px; }
+.rp-inflow-manager > summary::after { content: ''; margin-inline: auto 6px; width: 8px; height: 8px;
+  border: solid var(--mut); border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.rp-inflow-manager[open] > summary::after { transform: rotate(225deg); }
+.rp-inflow-body { border-top: 1px solid var(--line); padding-block: 10px 12px; }
+.rp-inflow-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-top: 12px; }
+.rp-inflow-grid > section { min-width: 0; }
+.rp-inflow-note, .rp-inflow-row-copy > span { font-size: 13px; color: var(--mut); }
+.rp-inflow-rows { list-style: none; padding: 0; margin: 0 0 8px; }
+.rp-inflow-rows > li { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  border-bottom: 1px solid var(--line); padding-block: 6px; }
+.rp-inflow-row-copy { display: grid; min-width: 0; overflow-wrap: anywhere; }
+.rp-inflow-rows > .rp-plan-row { display: grid; grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start; gap: 4px 8px; }
+.rp-plan-row-actions { display: flex; gap: 4px; }
+.rp-plan-row-actions .btn { white-space: nowrap; }
+.rp-plan-row-editor, .rp-plan-row > .rp-inflow-comparison { grid-column: 1 / -1; min-width: 0; }
+.rp-plan-row-editor:empty { display: none; }
+.rp-inflow-row-copy > .rp-plan-state { color: var(--fg); font-weight: 700; }
+.rp-inflow-comparison { display: grid; gap: 2px; margin: 0; color: var(--mut); font-size: 13px; }
+.rp-inflow-comparison > div { display: grid; grid-template-columns: 8ch minmax(0, 1fr); gap: 4px; }
+.rp-inflow-comparison dd { margin: 0; color: var(--fg); }
+.rp-inflow-deposit-label { display: block; overflow-wrap: anywhere; color: var(--mut); }
+.rp-inflow-figure, .rp-inflow-comparison time { white-space: nowrap; }
+.rp-inflow-figure { font-variant-numeric: tabular-nums; }
+.rp-plan-context { overflow-wrap: anywhere; font-weight: 600; }
+.rp-plan-preview { margin-top: 8px; }
+.rp-inflow-form [role=status]:not(:empty), .rp-inflow-form h4 + .rp-inflow-note { margin-top: 6px; }
+.rp-inflow-manager .btn[hidden] { display: none; }
+.rp-inflow-form { border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin-block: 6px 10px; }
+.rp-inflow-form h4 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
+.rp-inflow-form .fld { margin-top: 8px; grid-column: auto; }
+.rp-inflow-form .inp { display: block; width: 100%; min-width: 0; font: inherit; font-size: 16px;
+  color: var(--fg); background: var(--card2); padding-inline: 10px; color-scheme: dark; }
+:root[data-theme=light] .rp-inflow-form .inp { color-scheme: light; }
+.rp-plan-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 8px; }
+.rp-inflow-check { display: flex; align-items: center; gap: 8px; min-height: 44px; font-size: 15px; cursor: pointer; }
+.rp-inflow-check input { appearance: auto; inline-size: 18px; block-size: 18px; margin: 0; flex: none; }
+.rp-inflow-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.rp-inflow-error { font-size: 13px; color: var(--bad); }
+.rp-inflow-error:not(:empty) { margin-top: 8px; }
+.rp-inflow-form .inp[aria-invalid=true] { border-color: var(--bad); }
+.rp-leg i.dot.in.planned, .rp-hev.in.planned i { background: transparent; border: 2px solid var(--ok); }
+.rp-ev.in.planned { fill: var(--card); stroke: var(--ok); stroke-width: 1.7; }
+.rp-lists .rp-event-planned > .grow { display: grid; gap: 1px; }
+@media (max-width: 1023px) {
+  .rp-inflow-manager .btn.sm { min-width: 44px; min-height: 44px; }
+}
+@media (max-width: 650px) {
+  .rp-inflow-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .rp-inflow-grid > section + section { border-top: 1px solid var(--line); padding-top: 12px; }
+}
+@media (max-width: 430px) {
+  .rp-plan-fields { grid-template-columns: minmax(0, 1fr); }
+}
+
 /* --- 390 px and the tablet middle ------------------------------------------------------------------------------ */
 @media (max-width: 1319.98px) {
   /* the 12 month columns need the width: below this the rail moves above the heatmap instead of squeezing it */

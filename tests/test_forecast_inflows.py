@@ -1,0 +1,152 @@
+"""Forecast-only inflows are independent of imported history and account selection."""
+
+from datetime import date, timedelta
+
+import pytest
+
+from hermes_finance import api, reports, reports_page
+from test_reports_numbers import TODAY, _txn, books  # noqa: F401
+
+
+def _payroll(books, amounts, *, account="acc_chk"):
+    first = TODAY - timedelta(days=59)
+    for i, amount in enumerate(amounts):
+        _txn(books, f"pay_new_{i}", (first + timedelta(days=i * 14)).isoformat(), -amount,
+             "Example Payroll", "wages", account=account)
+    return f"{account}|USD|example payroll"
+
+
+def _events(payload, kind):
+    return [(e["date"], e["amount"]) for e in payload["events"] if e["kind"] == kind]
+
+
+def test_recurring_payroll_survives_bonus_without_forecasting_it(books):
+    key = _payroll(books, [1300] * 5)
+    date_before_bonus = TODAY - timedelta(days=1)
+    before = reports.forecast(books, date_before_bonus, paychecks={key: "add"})
+    _txn(books, "bonus", date_before_bonus.isoformat(), -5000, "Example Payroll", "wages")
+    pending = reports.forecast(books, date_before_bonus)
+    source = next(s for s in pending["paychecks"]["detected"] if s["key"] == key)
+    assert source["answer"] is None and source["cadence"] == "biweekly"
+    assert _events(pending, "paycheck") == []
+    added = reports.forecast(books, date_before_bonus, paychecks={key: "add"})
+    assert _events(added, "paycheck") == _events(before, "paycheck") == [("2026-11-26", 1300), ("2026-12-10", 1300)]
+    assert books.execute("SELECT category FROM v_transactions WHERE transaction_id='bonus'").fetchone()[0] == "Income"
+
+
+def test_manual_source_can_include_or_ignore_outliers_without_duplicate_events(books):
+    key = _payroll(books, [1300, 1300, 1300, 1300, 5000])
+    api.save_settings(books, {"reports_paychecks": {key: "add"}, "reports_paycheck_overrides": {key: True}})
+    filtered = reports_page.forecast(books, {}, TODAY)
+    source = next(s for s in filtered["paychecks"]["sources"] if s["key"] == key)
+    assert source == {"key": key, "label": "Example Payroll", "account_id": "acc_chk",
+                      "account_name": "Everyday checking", "manual": True, "detected": True, "exclude_outliers": True}
+    assert _events(filtered, "paycheck") == [("2026-11-26", 1300), ("2026-12-10", 1300)]
+    saved = api.save_settings(books, {"reports_paycheck_overrides": {key: False}})
+    assert saved["reports_paycheck_overrides"] == {key: False}
+    unfiltered = reports.forecast(books, TODAY)
+    assert _events(unfiltered, "paycheck") == [("2026-11-26", 1300), ("2026-12-10", 1300)]
+    api.save_settings(books, {"reports_paycheck_overrides": {}, "reports_paychecks": {}})
+    assert _events(reports.forecast(books, TODAY), "paycheck") == []
+
+
+def test_manual_source_cannot_invent_an_unknown_cadence(books):
+    key = _payroll(books, [1300] * 2)
+    before = reports_page.forecast(books, {}, TODAY)
+    assert any(s["key"] == key and not s["detected"] for s in before["paychecks"]["sources"])
+    api.save_settings(books, {"reports_paycheck_overrides": {key: False}})
+    after = reports_page.forecast(books, {}, TODAY)
+    assert any(s["key"] == key and s["manual"] and not s["detected"] for s in after["paychecks"]["sources"])
+    assert _events(after, "paycheck") == []
+
+
+def test_planned_inflows_are_one_off_forecast_only_and_respect_account_and_window(books):
+    row = {"label": "Expected reimbursement", "date": "2026-11-20", "amount": "42.75", "account_id": "acc_sav"}
+    baseline = books.execute("SELECT count(*) FROM transactions").fetchone()[0]
+    saved, = api.save_settings(books, {"reports_planned_inflows": [row]})["reports_planned_inflows"]
+    assert saved == row | {"id": saved["id"], "amount": 42.75, "currency": "USD"}
+    assert _events(reports.forecast(books, TODAY), "planned_inflow") == []  # savings is not ticked
+    accounts = ["acc_chk", "acc_sav"]
+    assert _events(reports.forecast(books, TODAY, 5, accounts=accounts), "planned_inflow") == []
+    included = reports.forecast(books, TODAY, 6, accounts=accounts)
+    assert _events(included, "planned_inflow") == [("2026-11-20", 42.75)]
+    assert included["expected"]["in"] == 42.75
+    assert "planned_inflows" not in included
+    assert reports_page.forecast(books, {}, TODAY)["planned_inflows"] == [saved]
+    assert _events(reports.forecast(books, date(2026, 11, 21), accounts=accounts), "planned_inflow") == []
+    edited, = api.save_settings(books, {"reports_planned_inflows": [saved | {"amount": "21.50"}]})["reports_planned_inflows"]
+    assert edited == saved | {"amount": 21.50}
+    assert api.save_settings(books, {"reports_planned_inflows": []})["reports_planned_inflows"] == []
+    assert books.execute("SELECT count(*) FROM transactions").fetchone()[0] == baseline
+
+
+def test_planned_inflow_can_match_early_different_deposit_and_unmatch(books):
+    plan = {"label": "Expected reimbursement", "date": "2026-11-20", "amount": "42.75", "account_id": "acc_chk"}
+    row, = api.save_settings(books, {"reports_planned_inflows": [plan]})["reports_planned_inflows"]
+    _txn(books, "deposit_early", "2026-11-14", -40, "Example reimbursement", "other_income")
+    ledger = [tuple(r) for r in books.execute("SELECT * FROM transactions ORDER BY transaction_id")]
+    assert _events(reports.forecast(books, TODAY), "planned_inflow") == [("2026-11-20", 42.75)]
+
+    update = row | {"matched_transaction_id": "deposit_early"}
+    saved, = api.save_settings(books, {"reports_planned_inflows": [update]}, today=TODAY)["reports_planned_inflows"]
+    assert saved == update
+    payload = reports_page.forecast(books, {}, TODAY)
+    assert _events(payload, "planned_inflow") == []
+    assert payload["expected"]["in"] == 0
+    assert payload["planned_inflows"] == [saved | {"match": {
+        "transaction_id": "deposit_early", "date": "2026-11-14", "label": "Example reimbursement", "amount": 40}}]
+    assert [tuple(r) for r in books.execute("SELECT * FROM transactions ORDER BY transaction_id")] == ledger
+    assert "planned_inflows" not in reports.forecast(books, TODAY)
+
+    books.execute("UPDATE transactions SET removed=1 WHERE transaction_id='deposit_early'")
+    # An ordinary edit does not drop the link, even when the transaction no longer exists in the feed.
+    edited, = api.save_settings(books, {"reports_planned_inflows": [row | {"label": "Revised reimbursement"}]},
+                                today=TODAY)["reports_planned_inflows"]
+    assert edited["matched_transaction_id"] == "deposit_early"
+    unavailable = reports_page.forecast(books, {}, TODAY)
+    assert unavailable["planned_inflows"] == [edited | {"match": None}]
+    assert _events(unavailable, "planned_inflow") == []
+    api.save_settings(books, {"reports_planned_inflows": [edited | {"matched_transaction_id": None}]}, today=TODAY)
+    assert _events(reports.forecast(books, TODAY), "planned_inflow") == [("2026-11-20", 42.75)]
+
+
+def test_planned_inflow_candidates_and_validation(books):
+    plan = {"label": "Expected deposit", "date": "2026-11-15", "amount": "42.75", "account_id": "acc_chk"}
+    first, second = api.save_settings(books, {"reports_planned_inflows": [plan, plan]})["reports_planned_inflows"]
+    _txn(books, "exact", "2026-11-12", -42.75, "Exact", "other_income")
+    _txn(books, "close", "2026-11-15", -45, "Close", "other_income")
+    _txn(books, "old_exact", "2026-10-01", -42.75, "Old exact", "other_income")
+    _txn(books, "pending", "2026-11-15", -42.75, "Pending", "other_income")
+    books.execute("UPDATE transactions SET pending=1 WHERE transaction_id='pending'")
+    _txn(books, "foreign", "2026-11-15", -42.75, "Foreign", "other_income", currency="EUR")
+    _txn(books, "other_account", "2026-11-15", -42.75, "Other account", "other_income", account="acc_sav")
+    _txn(books, "outflow", "2026-11-15", 42.75, "Outflow", "groceries")
+    _txn(books, "own_transfer", "2026-11-15", -42.75, "Transfer", "transfer_out")
+    _txn(books, "future", "2026-11-16", -42.75, "Future", "other_income")
+    before = reports_page.forecast_inflow_matches(books, {"id": first["id"]}, TODAY)["candidates"]
+    ids = [r["transaction_id"] for r in before]
+    assert ids[:2] == ["exact", "close"]
+    invalid = {"pending", "foreign", "other_account", "outflow", "own_transfer", "future", "unknown"}
+    assert "old_exact" in ids and not invalid.intersection(ids)
+    for bad_id in invalid:
+        with pytest.raises(api.ApiError, match="posted deposit"):
+            api.save_settings(books, {"reports_planned_inflows": [first | {"matched_transaction_id": bad_id}]}, today=TODAY)
+    matched, _ = api.save_settings(books, {"reports_planned_inflows": [first | {"matched_transaction_id": "exact"}, second]},
+                                   today=TODAY)["reports_planned_inflows"]
+    after = reports_page.forecast_inflow_matches(books, {"id": second["id"]}, TODAY)["candidates"]
+    assert "exact" not in {r["transaction_id"] for r in after}
+    with pytest.raises(api.ApiError, match="already matched"):
+        api.save_settings(books, {"reports_planned_inflows": [matched, second | {"matched_transaction_id": "exact"}]}, today=TODAY)
+    with pytest.raises(api.ApiError, match="Unmatch"):
+        api.save_settings(books, {"reports_planned_inflows": [matched | {"account_id": "acc_sav"}, second]}, today=TODAY)
+
+
+@pytest.mark.parametrize("invalid", [{"amount": True}, {"amount": "NaN"}, {"amount": "1.111"}, {"amount": -1},
+                                    {"amount": "1e99999"}, {"date": "2026-02-30"}, {"account_id": "acc_eur"},
+                                    {"label": " "}, {"id": "unknown"}])
+def test_bad_planned_inflow_cannot_partially_write_other_settings(books, invalid):
+    row = {"label": "Test deposit", "date": "2026-11-20", "amount": "10.00", "account_id": "acc_chk"}
+    with pytest.raises(api.ApiError) as exc:
+        api.save_settings(books, {"reports_planned_inflows": [row | invalid], "reports_paychecks": {"test": "add"}})
+    assert exc.value.field == "reports_planned_inflows"
+    assert not reports.paycheck_answers(books)

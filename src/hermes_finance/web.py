@@ -106,6 +106,7 @@ FEATURE_FILES = ("iconpick", "goals", "txmeta", "billcal", "rollover", "alpaca",
                  "budgets")                                                        # + polish P2A's grouped Budgets (last)
 STATIC_FILES["enablebanking.js"] = "text/javascript; charset=utf-8"
 STATIC_FILES["popclose.js"] = "text/javascript; charset=utf-8"   # B2: one close-on-scroll rule for every popover (no CSS)
+STATIC_FILES["forecastinflows.js"] = "text/javascript; charset=utf-8"   # Forecast inflow management (styled in reports.css)
 STATIC_FILES.update({f"{n}.js": "text/javascript; charset=utf-8" for n in FEATURE_FILES})
 STATIC_FILES.update({f"{n}.css": "text/css; charset=utf-8" for n in FEATURE_FILES})
 # Root paths browsers ask for on their own -> the static file they get.
@@ -492,7 +493,7 @@ class App:
             if path == "/api/budgets/move":
                 return self._json(200, api.move_budgets(conn, data))
             if path == "/api/settings":
-                return self._json(200, api.save_settings_for_owner(conn, data, chat._request_owner(req)))
+                return self._json(200, api.save_settings_for_owner(conn, data, chat._request_owner(req), self.today()))
             if path == "/api/manual":
                 return self._json(200, self._with_photo(conn, api.manual_create(conn, data, self.today())))
             m = MANUAL_PATH.fullmatch(path)
@@ -958,6 +959,7 @@ def render_page(s: dict[str, Any], tailnet: bool = False, shell: dict[str, Any] 
 <script src="/static/import.js" defer></script>
 <script src="/static/enablebanking.js" defer></script>
 <script src="/static/popclose.js" defer></script>
+<script src="/static/forecastinflows.js" defer></script>
 {''.join(f'<script src="/static/{n}.js" defer></script>' for n in FEATURE_FILES)}
 <script src="/static/app.js" defer></script>
 </head>

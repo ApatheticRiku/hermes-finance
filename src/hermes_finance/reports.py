@@ -35,6 +35,7 @@ import statistics
 from collections import defaultdict
 from datetime import date, timedelta
 from typing import Any, Iterable, Mapping
+from uuid import uuid4
 
 from . import billcal, insights, money
 from .db import ais_balance_state, account_policy_sql, display_currency, now
@@ -59,6 +60,10 @@ PAYCHECK_CADENCES = ("weekly", "biweekly", "monthly", "bimonthly")
 PAYCHECK_SETTING = "reports_paychecks"
 PAYCHECK_SETTING_MAX_BYTES = 20_000
 PAYCHECK_SETTING_MAX_ENTRIES = 200
+PAYCHECK_OVERRIDES_SETTING = "reports_paycheck_overrides"
+PLANNED_INFLOWS_SETTING = "reports_planned_inflows"
+MAX_PLANNED_INFLOWS = 100
+FORECAST_INPUT_BYTES = 50_000
 # The accounts the forecast line uses (q4): a JSON list of account ids under this setting. A page tick writes the whole
 # list; `forecast()` reads it when `accounts` is None, so the page and the agent tool show the same line.
 FORECAST_ACCOUNTS_SETTING = "reports_forecast_accounts"
@@ -637,17 +642,177 @@ def _write_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
                      (key, value, now()))
 
 
+def _forecast_input(conn: sqlite3.Connection, key: str) -> Any:
+    row = conn.execute("SELECT value FROM settings WHERE key = ? AND LENGTH(CAST(value AS BLOB)) <= ?",
+                       (key, FORECAST_INPUT_BYTES)).fetchone()
+    try:
+        return json.loads(row[0]) if row else None
+    except (ValueError, TypeError, RecursionError):
+        return None
+
+
+def _source_parts(key: str) -> list[str]:
+    return key.rsplit("|", 2)
+
+
+def _valid_source(key: Any) -> bool:
+    return (isinstance(key, str) and 0 < len(key) <= 200 and key == key.strip()
+            and len(parts := _source_parts(key)) == 3 and bool(parts[0])
+            and re.fullmatch(r"[A-Z]{3}", parts[1]) is not None
+            and bool(parts[2]) and parts[2] == _paycheck_key(parts[2], None))
+
+
+def clean_paycheck_overrides(value: Any) -> dict[str, bool]:
+    if (not isinstance(value, dict) or len(value) > PAYCHECK_SETTING_MAX_ENTRIES
+            or any(not _valid_source(key) or not isinstance(flag, bool) for key, flag in value.items())
+            or len(json.dumps(value)) > FORECAST_INPUT_BYTES):
+        raise ReportError("paycheck sources need an account, currency, merchant and boolean outlier preference")
+    return value
+
+
+def paycheck_overrides(conn: sqlite3.Connection) -> dict[str, bool]:
+    try:
+        return clean_paycheck_overrides(_forecast_input(conn, PAYCHECK_OVERRIDES_SETTING))
+    except ReportError:
+        return {}
+
+
+def _planned_fields(row: Any) -> dict[str, Any]:
+    if not isinstance(row, dict):
+        raise ReportError("each planned inflow must be an object")
+    label, day, amount, account = (row.get(k) for k in ("label", "date", "amount", "account_id"))
+    if not isinstance(label, str) or not 0 < len(label.strip()) <= 120 or any(ord(c) < 32 for c in label):
+        raise ReportError("a planned inflow needs a label up to 120 characters")
+    try:
+        if not isinstance(day, str) or len(day) != 10 or date.fromisoformat(day).isoformat() != day:
+            raise ValueError
+    except ValueError:
+        raise ReportError("a planned inflow needs a valid date (YYYY-MM-DD)") from None
+    if (not isinstance(amount, (int, float, str)) or isinstance(amount, bool)
+            or not re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,2})?", str(amount)) or float(amount) <= 0):
+        raise ReportError("a planned inflow needs a positive amount with up to two decimal places")
+    if not isinstance(account, str) or not account or len(account) > 200:
+        raise ReportError("a planned inflow needs a receiving cash account")
+    return {"label": label.strip(), "date": day, "amount": float(amount), "account_id": account}
+
+
+def planned_inflows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = _forecast_input(conn, PLANNED_INFLOWS_SETTING)
+    if not isinstance(rows, list) or len(rows) > MAX_PLANNED_INFLOWS:
+        return []
+    clean = {}
+    for row in rows:
+        try:
+            fields = _planned_fields(row)
+        except ReportError:
+            continue
+        key, currency = row.get("id"), row.get("currency")
+        if (isinstance(key, str) and re.fullmatch(r"[0-9a-f]{32}", key)
+                and isinstance(currency, str) and re.fullmatch(r"[A-Z]{3}", currency)):
+            match = row.get("matched_transaction_id")
+            clean[key] = dict(fields, id=key, currency=currency)
+            if _transaction_id(match):
+                clean[key]["matched_transaction_id"] = match
+    return list(clean.values())
+
+
+def _transaction_id(value: Any) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= 512
+
+
+def _deposit_query(currency: str) -> str:
+    return f"""SELECT v.transaction_id, v.date,
+                      COALESCE(NULLIF(TRIM(v.merchant_name), ''), v.name) AS label, ROUND(-v.amount, 2) AS amount
+               FROM v_transactions v WHERE v.account_id = ? AND v.date <= ? AND v.pending = 0 AND v.amount < 0
+                 AND COALESCE(v.is_transfer, 0) = 0 AND {insights.currency_is_sql(currency, "v.iso_currency")} """
+
+
+def _matched_deposit(conn: sqlite3.Connection, inflow: dict[str, Any], today: date) -> dict[str, Any] | None:
+    row = conn.execute(_deposit_query(inflow["currency"]) + " AND v.transaction_id = ?",
+                       (inflow["account_id"], today.isoformat(), inflow["matched_transaction_id"])).fetchone()
+    return dict(row) if row is not None else None
+
+
+def planned_inflow_candidates(conn: sqlite3.Connection, inflow_id: str, today: date) -> list[dict[str, Any]]:
+    plans = planned_inflows(conn)
+    plan = next((r for r in plans if r["id"] == inflow_id), None)
+    if plan is None:
+        raise ReportError("Planned inflow not found")
+    if plan.get("matched_transaction_id"):
+        return []
+    claimed = [r["matched_transaction_id"] for r in plans if "matched_transaction_id" in r]
+    # shortcut: show the closest 30 candidates; add a wider search if users routinely reconcile much older deposits.
+    skip = " AND v.transaction_id NOT IN (" + ",".join("?" for _ in claimed) + ")" if claimed else ""
+    # An exact amount within a week outranks nearby deposits; otherwise prefer the closest date.
+    gap = "ABS(julianday(v.date) - julianday(?))"
+    sql = (_deposit_query(plan["currency"]) + skip + f"""
+           ORDER BY (ROUND(-v.amount, 2) = ? AND {gap} <= 7) DESC, {gap}, v.date DESC, v.transaction_id
+           LIMIT 30""")
+    args = (plan["account_id"], today.isoformat(), *claimed, plan["amount"], plan["date"], plan["date"])
+    return [dict(row) for row in conn.execute(sql, args)]
+
+
+def clean_planned_inflows(conn: sqlite3.Connection, rows: Any, today: date) -> list[dict[str, Any]]:
+    if not isinstance(rows, list) or len(rows) > MAX_PLANNED_INFLOWS:
+        raise ReportError(f"save up to {MAX_PLANNED_INFLOWS} planned inflows")
+    old = {r["id"]: r for r in planned_inflows(conn)}
+    table = forecast_accounts(conn)
+    eligible = {a["account_id"] for a in table["accounts"]}
+    seen, matched = set(), set()
+    clean = []
+    for row in rows:
+        fields = _planned_fields(row)
+        key = row.get("id") if "id" in row else uuid4().hex
+        if not isinstance(key, str) or key in seen or ("id" in row and key not in old):
+            raise ReportError("invalid or duplicate planned inflow ID")
+        seen.add(key)
+        account = fields["account_id"]
+        previous = old.get(key)
+        if previous and account == previous["account_id"]:
+            currency = previous["currency"]
+        elif account in eligible:
+            currency = table["currency"]
+        else:
+            raise ReportError("select a cash account in the forecast currency")
+        plan = dict(fields, id=key, currency=currency)
+        old_match = previous.get("matched_transaction_id") if previous else None
+        match = row.get("matched_transaction_id", old_match)
+        if match is not None:
+            if not _transaction_id(match):
+                raise ReportError("Select a posted deposit")
+            if match in matched:
+                raise ReportError("This deposit is already matched to another inflow")
+            if old_match and previous and account != previous["account_id"]:
+                raise ReportError("Unmatch the deposit before changing accounts")
+            plan["matched_transaction_id"] = match
+            # Keep a prior match if its feed row later disappears; only the owner can reopen the plan.
+            if match != old_match and _matched_deposit(conn, plan, today) is None:
+                raise ReportError("Select a posted deposit in the same account and currency")
+            matched.add(match)
+        clean.append(plan)
+    if len(json.dumps(clean)) > FORECAST_INPUT_BYTES:
+        raise ReportError("planned inflow entries are too large")
+    return clean
+
+
+def _paycheck_cadence(history: list[tuple[date, float]]) -> str | None:
+    gaps = [(b[0] - a[0]).days for a, b in zip(history, history[1:]) if b[0] > a[0]]
+    return insights._cadence(statistics.median(gaps)) if gaps else None
+
+
 def detected_paychecks(conn: sqlite3.Connection, today: date,
-                       answers: Mapping[str, str] | None = None) -> dict[str, Any]:
+                       answers: Mapping[str, str] | None = None,
+                       overrides: Mapping[str, bool] | None = None) -> dict[str, Any]:
     """Recurring income deposits that look like a paycheck, one candidate per source. A paycheck is a candidate only
     for the forecast once the owner answers it (q5): `answer` is the saved "add" / "omit", else None. Until then it is
     not in the line. Amounts are positive medians of the last three deposits; `next_expected` is the last deposit
     plus the detected cadence."""
     display = display_currency(conn)
     answers = dict(answers or {})
+    overrides = overrides or {}
     since = f"{insights.add_months(insights.month_of(today), -PAYCHECK_LOOKBACK_MONTHS)}-01"
     rows = conn.execute(
-        f"""SELECT v.transaction_id, v.date, v.name, v.merchant_name, v.amount, v.account_id
+        f"""SELECT v.transaction_id, v.date, v.name, v.merchant_name, v.amount, v.account_id, v.account_name
             FROM v_transactions v
             WHERE v.is_income = 1 AND {insights.currency_is_sql(display, "v.iso_currency")}
               AND v.date >= ? AND v.date <= ?
@@ -657,22 +822,32 @@ def detected_paychecks(conn: sqlite3.Connection, today: date,
         key = _paycheck_key(r["name"], r["merchant_name"])
         if key:
             groups[(key, r["account_id"])].append(r)
-    sources = []
+    sources, choices = [], {}
     for (key, account_id), deposits in groups.items():
+        source_key = _paycheck_source_key(key, account_id, display)
+        latest = deposits[-1]
+        label = ((latest["merchant_name"] or latest["name"]) or "").strip() or key
+        mode = overrides.get(source_key)
+        choice = choices[source_key] = {"key": source_key, "label": label, "account_id": account_id,
+                                        "account_name": latest["account_name"], "manual": source_key in overrides,
+                                        "detected": False, "exclude_outliers": mode}
         if len(deposits) < 3:     # like insights.recurring: 3+ deposits for weekly / every 2 weeks / monthly
             continue
-        amounts = [_r(-d["amount"]) for d in deposits]
-        if any(a <= 0 for a in amounts) or not insights._stable(amounts):
+        history = [(date.fromisoformat(d["date"]), _r(-d["amount"])) for d in deposits]
+        if any(a <= 0 for _, a in history):
             continue
-        days = [date.fromisoformat(d["date"]) for d in deposits]
-        gaps = [(b - a).days for a, b in zip(days, days[1:]) if (b - a).days > 0]
-        if not gaps:
+        observed_days = {d for d, _ in history}
+        cadence = _paycheck_cadence(history)
+        if mode is True or (mode is None and (cadence not in PAYCHECK_CADENCES
+                                             or not insights._stable([a for _, a in history]))):
+            # Bills already use a stable majority to keep one-off payments from masking a recurring stream.
+            core = insights._detect(history, min_core=3)
+            if core is None or not insights._regular(core[2], core[0]):
+                continue
+            cadence, _, history = core
+        if cadence not in PAYCHECK_CADENCES:
             continue
-        interval = statistics.median(gaps)
-        cadence = next((c for c in PAYCHECK_CADENCES
-                        if insights.CADENCE_RANGE[c][0] <= interval <= insights.CADENCE_RANGE[c][1]), None)
-        if cadence is None:
-            continue
+        days, amounts = zip(*history)
         last = days[-1]
         step = insights.NOMINAL_DAYS[cadence]
         anchor = insights._month_anchor(days) if cadence in billcal.STEP_MONTHS else None
@@ -680,23 +855,32 @@ def detected_paychecks(conn: sqlite3.Connection, today: date,
                else last + timedelta(days=step))
         if (today - nxt).days > insights.NOMINAL_DAYS[cadence]:   # missed a whole extra cycle: it stopped
             continue
-        latest = deposits[-1]
+        # A bonus combined with payroll on its due date already landed; do not project that cycle again.
+        while nxt in observed_days:
+            nxt = billcal._cycle(nxt, cadence, 1, anchor or nxt.day)
+        choice["detected"] = True
         sources.append({
-            "key": _paycheck_source_key(key, account_id, display),
+            "key": source_key,
             "key_label": key,
-            "label": ((latest["merchant_name"] or latest["name"]) or "").strip() or key,
+            "label": label,
             "amount": _r(statistics.median(amounts[-3:])),
             "cadence": cadence, "cadence_label": insights.CADENCE_LABELS[cadence],
             "last_date": last.isoformat(), "next_expected": nxt.isoformat(),
             **({"anchor_day": anchor} if anchor is not None else {}),
-            "days_until": (nxt - today).days, "count": len(deposits),
+            "days_until": (nxt - today).days, "count": len(history),
             "account_id": account_id,
-            "answer": answers.get(_paycheck_source_key(key, account_id, display)),
+            "answer": "add" if source_key in overrides else answers.get(source_key),
         })
+    for key, mode in overrides.items():
+        if key not in choices:
+            account_id, _, label = _source_parts(key)
+            choices[key] = {"key": key, "label": label, "account_id": account_id, "account_name": None,
+                            "manual": True, "detected": False, "exclude_outliers": mode}
     sources.sort(key=lambda s: (s["next_expected"], -s["amount"], s["key"]))
     waiting = [s for s in sources if s["answer"] is None]
     return {"today": today.isoformat(), "currency": display, "count": len(sources),
-            "waiting": len(waiting), "sources": sources}
+            "waiting": len(waiting), "sources": sources,
+            "choices": sorted(choices.values(), key=lambda s: (s["label"].casefold(), s["key"]))}
 
 
 # --- 6. The forecast (q4, q5, q6) ------------------------------------------------------------------------------
@@ -791,7 +975,7 @@ def _in_window(item: dict[str, Any], start: date, end: date, today: date) -> lis
 
 def forecast(conn: sqlite3.Connection, today: date, days: int = FORECAST_DAYS,
              accounts: Iterable[str] | None = None, paychecks: Mapping[str, str] | Iterable[str] | None = None,
-             rec: dict[str, Any] | None = None) -> dict[str, Any]:
+             rec: dict[str, Any] | None = None, *, manage_inflows: bool = False) -> dict[str, Any]:
     """The next `days` days of available balance on the chosen accounts.
 
     Opening = the bank's available balance of the chosen accounts (q4: checking by default, savings when ticked,
@@ -826,14 +1010,14 @@ def forecast(conn: sqlite3.Connection, today: date, days: int = FORECAST_DAYS,
     # paycheck into an unticked savings account never reaches the checking balance, so drawing it would overstate the
     # line. It is listed with its account and a warning instead (reviewer question on t_4b666ab1).
     answers, answers_dropped = _answers(paychecks, conn)
-    found = detected_paychecks(conn, today, answers)
+    found = detected_paychecks(conn, today, answers, paycheck_overrides(conn))
     names = {a["account_id"]: a["name"] for a in table["accounts"]}
     names.update({a["account_id"]: a["name"] for a in table["unavailable"]})
     chosen_ids = {a["account_id"] for a in chosen}
     included, excluded = [], []
     for src in found["sources"]:
         src["account_name"] = names.get(src["account_id"])
-        if answers.get(src["key"]) != "add":
+        if src["answer"] != "add":
             continue
         if src["account_id"] not in chosen_ids:
             excluded.append({k: src[k] for k in ("key", "label", "amount", "cadence", "cadence_label", "last_date",
@@ -849,6 +1033,14 @@ def forecast(conn: sqlite3.Connection, today: date, days: int = FORECAST_DAYS,
             events.append({"date": max(when, start).isoformat(), "label": src["label"], "kind": "paycheck",
                            "amount": _r(src["amount"]), "category": None, "variable": False, "source": src["key"],
                            "confirmed": True, "overdue": when < start})
+    planned = planned_inflows(conn)
+    for inflow in planned:
+        if (inflow.get("matched_transaction_id") or inflow["account_id"] not in chosen_ids or inflow["currency"] != display
+                or not start.isoformat() <= inflow["date"] <= end.isoformat()):
+            continue
+        events.append({"date": inflow["date"], "label": inflow["label"], "kind": "planned_inflow",
+                       "amount": inflow["amount"], "category": None, "variable": False, "source": inflow["id"],
+                       "confirmed": True, "overdue": False})
     events.sort(key=lambda e: (e["date"], e["label"].casefold()))
 
     everyday = _everyday(conn, today, rec)
@@ -910,7 +1102,10 @@ def forecast(conn: sqlite3.Connection, today: date, days: int = FORECAST_DAYS,
         "everyday": everyday,
         "events": events,
         "paychecks": {"detected": found["sources"], "included": included, "excluded_by_account": excluded,
-                      "answers_dropped": answers_dropped},
+                      "answers_dropped": answers_dropped,
+                      **({"sources": found["choices"]} if manage_inflows else {})},
+        **({"planned_inflows": [r | {"match": _matched_deposit(conn, r, today)}
+                               if "matched_transaction_id" in r else r for r in planned]} if manage_inflows else {}),
         "expected": expected,
         "bills_total": bills_total,
         "lines": lines,

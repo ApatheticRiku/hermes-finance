@@ -2,14 +2,14 @@
  * (hermes-finance-reports-cash-4c710f19113adaf6: Spending C heatmap + KPI rail, Cash flow B money flow, Forecast A
  * balance line, at 390 px and up).
  *
- * Data: GET /api/reports/spending, /cashflow, /forecast and /activity, drawn only from reports.py's functions. The two
- * answers (the forecast's accounts, a paycheck Add or Leave out) save through POST /api/settings. Every number and every
+ * Data: GET /api/reports/spending, /cashflow, /forecast and /activity, drawn only from reports.py's functions. Forecast
+ * choices save through POST /api/settings. Every number and every
  * name is a text node built with h()/sv(); nothing here writes HTML, and the charts are createElementNS from numbers.
  * No percentage on the forecast (q6): the two lines are named, never a confidence band. */
 (window.HF_EXT = window.HF_EXT || []).push((X) => {
   'use strict';
   const {$, h, fill, sv, icon, glyph, card, money, money2, bigMoney, plural, monthName, monthLabel, monthShort,
-    thisMonth, fmtDate, RGB, ACC, OK, WARN, BAD, PAGES, S, RENDER, api, post, toast, route,
+    thisMonth, fmtDate, moneyIn, RGB, ACC, OK, WARN, BAD, PAGES, S, RENDER, api, post, toast, route,
     errorCard, skel, lnk, pill, msgBox, ibadge, rgbOf, HOOKS, todayISO, currencyDigits, LOC} = X;
 
   PAGES.reports = 'Reports';
@@ -235,6 +235,16 @@
     fill($('page'), topBar(view), body);
     drawWindow();
     const path = {spending: '/api/reports/spending', cashflow: '/api/reports/cashflow', forecast: '/api/reports/forecast'}[view];
+    async function refreshInflows(focusId) {
+      try {
+        const d = await api(path, windowParams(w));
+        if (!body.isConnected) return;
+        fill(body, drawForecast(d, refreshInflows, true));
+        ($(focusId) || $('rp-inflows-summary'))?.focus();
+      } catch (e) {
+        if (body.isConnected) fill(body, errorCard(e, () => refreshInflows(focusId)));
+      }
+    }
     return api(path, windowParams(w)).then((d) => {
       body.removeAttribute('aria-busy');
       if (REP.view !== view || REP.key !== key) return;   // a newer tap already drew
@@ -243,7 +253,8 @@
         REP.shown = `${monthShort(a)}${a.slice(0, 4) === z.slice(0, 4) ? '' : ` ${a.slice(0, 4)}`} – ${monthShort(z)} ${z.slice(0, 4)}`;
         drawWindow();
       }
-      fill(body, {spending: drawSpending, cashflow: drawCashflow, forecast: drawForecast}[view](d, d.month));
+      fill(body, view === 'forecast' ? drawForecast(d, refreshInflows)
+        : (view === 'spending' ? drawSpending : drawCashflow)(d, d.month));
     }).catch((e) => {
       body.removeAttribute('aria-busy');
       fill(body, errorCard(e, () => renderReports()));
@@ -639,7 +650,7 @@
   }
 
   // --- Forecast (A): the balance line, the accounts, the ask-first paycheck card ----------------------------------
-  function drawForecast(d) {
+  function drawForecast(d, refreshInflows, inflowsOpen = false) {
     const out = [];
     out.push(accountsCard(d));
     const k = d.expected;
@@ -651,7 +662,7 @@
     // reports.css gives every date string the phone's two-line strip instead of tuning a width band to one date.
     const availYear = /\d{4}/.test(availWhen);
     out.push(h('div', {class: `rp-kpis${availYear ? ' rp-year' : ''}`},
-      kpi('Expected in', money(k.in), RGB.ok, 'Confirmed paychecks for these accounts in this window.',
+      kpi('Expected in', money(k.in), RGB.ok, 'Paychecks and planned inflows for these accounts in this window.',
         waiting.length ? h('p', {class: 'rp-note'}, incomeNote) : null),
       kpi('Expected out', money(k.out), RGB.bad, 'bills and typical everyday spending'),
       kpi('Net', `${k.net < 0 ? '' : '+'}${money(k.net)}`, k.net < 0 ? RGB.bad : RGB.ok, k.net < 0 ? 'more out than in' : 'to the good'),
@@ -666,6 +677,7 @@
         h('span', {class: 'amt v'}, money2(s.amount)))),
       h('p', {class: 'rp-note'}, 'Tick that account above, or leave the paycheck out. Until then it is not counted.')));
     out.push(chartCard(d));
+    if (HOOKS.forecastInflows) out.push(HOOKS.forecastInflows(d, refreshInflows, inflowsOpen));
     out.push(h('div', {class: 'rp-lists'},
       inflowCard(d), billsCard(d)));
     const notes = d.warnings.filter((w) => !w.startsWith('possible paycheck:'));
@@ -739,7 +751,8 @@
     const phone = innerWidth < 1024;
     const lines = d.lines;
     const low = d.lowest;
-    const hasIn = d.events.some((e) => e.amount > 0), hasOut = d.events.some((e) => e.amount < 0);
+    const hasIn = d.events.some((e) => e.amount > 0 && e.kind !== 'planned_inflow');
+    const hasPlanned = d.events.some((e) => e.kind === 'planned_inflow'), hasOut = d.events.some((e) => e.amount < 0);
     const hzRange = `${fmtDate(d.horizon.start)}${d.horizon.days > 1 ? `–${fmtDate(d.horizon.end)}` : ''}`;
     const hzYear = /\d{4}/.test(hzRange);     // a range that crosses the year is longer than a phone's (or a narrow desktop card's) one-line title
     const box = h('section', {class: 'card rp-chart'},
@@ -751,11 +764,12 @@
           h('span', {class: 'rp-hzsep'}, ' · '),
           h('span', {class: 'rp-hzr'}, hzRange)),
         h('small', {}, 'projected, chosen accounts'),
-        info('A lower and a higher everyday-spending case. Bills and paychecks are the same in both.', '', 'the balance line')),
+        info('A lower and a higher everyday-spending case. Bills, paychecks and planned inflows are the same in both.', '', 'the balance line')),
       h('div', {class: 'rp-leg'},
         h('span', {}, h('i', {class: 'dash'}), 'Projected'),
         h('span', {}, h('i', {class: 'band'}), 'Lower to higher everyday spending'),
         hasIn ? h('span', {}, h('i', {class: 'dot in'}), 'Paycheck') : null,
+        hasPlanned ? h('span', {}, h('i', {class: 'dot in planned'}), 'Planned inflow') : null,
         hasOut ? h('span', {}, h('i', {class: 'dot out'}), 'Bill') : null),
       forecastLine(d, phone),
       h('div', {class: 'rp-ends'},
@@ -767,12 +781,18 @@
   }
 
   function forecastLine(d, phone) {
-    const W = chartW(), H = phone ? 300 : 316, L = phone ? 40 : 50, R = 12, T = 18, B = phone ? 66 : 62;
+    const W = chartW(), H = phone ? 300 : 316, R = 12, T = 18, B = phone ? 66 : 62;
     const lines = d.lines;
     const all = [...lines.lower.points, ...lines.expected.points, ...lines.higher.points].map((p) => p.balance);
     let min = Math.min(...all), max = Math.max(...all);
     const pad = Math.max(50, (max - min) * 0.12);
     min -= pad; max += pad;
+    const span = max - min;
+    // A large planned deposit must not create thousands of grid lines at $1,000 intervals.
+    const base = span > 4000 ? 1000 : span > 1500 ? 500 : 250;
+    const power = 10 ** Math.floor(Math.log10(span / 8));
+    const step = Math.max(base, ([1, 2, 5, 10].find((n) => n * power >= span / 8) || 10) * power);
+    const L = Math.max(phone ? 40 : 50, span > 10000 ? 8 * Math.max(money(min).length, money(max).length) + 6 : 0);
     const n = lines.expected.points.length;
     const x = (i) => L + (i * (W - L - R)) / Math.max(1, n - 1);
     const yy = (v) => T + ((max - v) * (H - T - B)) / Math.max(1, max - min);
@@ -783,17 +803,17 @@
     const band = lines.lower.points.concat([...lines.higher.points].reverse());
     const bandD = band.map((p, i) => `${i ? 'L' : 'M'}${x(i < n ? i : 2 * n - 1 - i).toFixed(1)},${yy(p.balance).toFixed(1)}`).join('') + 'Z';
     const grid = [];
-    const span = max - min, step = span > 4000 ? 1000 : span > 1500 ? 500 : 250;
     for (let v = Math.ceil(min / step) * step; v <= max; v += step) {
       grid.push(sv('line', {x1: L, x2: W - R, y1: yy(v).toFixed(1), y2: yy(v).toFixed(1), class: 'rp-gl'}),
         sv('text', {x: 0, y: (yy(v) + 4).toFixed(1), class: 'rp-tick'}, money(v)));
     }
     const dayIndex = (iso) => Math.max(0, Math.min(n - 1, Math.round((new Date(`${iso}T12:00:00`) - new Date(`${d.horizon.start}T12:00:00`)) / 86400000)));
-    const dotted = d.events.filter((e) => e.date >= d.horizon.start && e.date <= d.horizon.end && Math.abs(e.amount) >= 1);
+    const dotted = d.events.filter((e) => e.date >= d.horizon.start && e.date <= d.horizon.end
+      && (e.kind === 'planned_inflow' || Math.abs(e.amount) >= 1));
     const markers = dotted.map((e) => {
       const i = dayIndex(e.date);
       return sv('circle', {cx: x(i).toFixed(1), cy: yy(exp[i].balance).toFixed(1), r: 3.2, 'data-day': i,
-        class: e.amount > 0 ? 'rp-ev in' : 'rp-ev out'});
+        class: e.kind === 'planned_inflow' ? 'rp-ev in planned' : e.amount > 0 ? 'rp-ev in' : 'rp-ev out'});
     });
     // The lowest expected balance is a yellow dot; what it says ("Expected balance on <date> · <amount>") is in the
     // card that hovering, tapping or stepping onto that day opens (forecasthover.js), never written on the chart.
@@ -820,9 +840,12 @@
       h('h3', {}, h('span', {class: 'hi', style: {'--rgb': RGB.ok}}, glyph('arrow-up')),
         h('span', {class: 'ttl'}, 'Expected inflows'), h('small', {}, `${fmtDate(d.horizon.start)}–${fmtDate(d.horizon.end)}`),
         rows.length ? null : info('Nothing expected in.', '', 'expected inflows')),
-      rows.length ? rows.map((e) => h('div', {class: 'li'},
-        h('span', {class: 'grow'}, h('b', {}, e.label), h('span', {}, fmtDate(e.date))),
-        h('span', {class: 'amt v pos'}, `+${money2(e.amount)}`))) : null,
+      rows.length ? rows.map((e) => {
+        const planned = e.kind === 'planned_inflow';
+        return h('div', {class: planned ? 'li rp-event-planned' : 'li'},
+          h('span', {class: 'grow'}, h('b', {}, e.label), h('span', {}, `${fmtDate(e.date)}${planned ? ' · Planned' : ''}`)),
+          h('span', {class: 'amt v pos'}, `+${moneyIn(e.currency || d.currency, e.amount, true)}`));
+      }) : null,
       h('div', {class: 'rp-tot'}, h('span', {}, plural(rows.length, 'expected deposit')), h('b', {class: 'v'}, money2(d.expected.in))));
   }
 

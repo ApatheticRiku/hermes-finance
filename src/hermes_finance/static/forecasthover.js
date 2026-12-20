@@ -13,7 +13,7 @@
  * replays that answer, shows the same card. */
 (window.HF_EXT = window.HF_EXT || []).push((X) => {
   'use strict';
-  const {h, sv, money, money2, fmtDate, asDate, LOC, todayISO, HOOKS} = X;
+  const {h, sv, money, moneyIn, fmtDate, asDate, LOC, todayISO, HOOKS} = X;
   const GAP = 14;       // px between the point and the card's side
   const ABOVE = 12;     // px between the point and the card's bottom edge when the card sits above it
   const BELOW = 16;
@@ -48,8 +48,9 @@
       const p = exp[i];
       const kids = [h('div', {class: 'rp-hd'}, `${weekday(p.date)}, ${fmtDate(p.date)}${p.date === today ? ' · today' : ''}`)];
       for (const e of byDay.get(i) || []) {
-        kids.push(h('div', {class: `rp-hev ${e.amount > 0 ? 'in' : 'out'}`}, h('i'),
-          `${e.label} · ${e.amount > 0 ? '+' : '−'}${money2(Math.abs(e.amount))}`));
+        const planned = e.kind === 'planned_inflow';
+        kids.push(h('div', {class: `rp-hev ${e.amount > 0 ? 'in' : 'out'}${planned ? ' planned' : ''}`}, h('i'),
+          `${e.label} · ${planned ? 'Planned · ' : ''}${e.amount > 0 ? '+' : '−'}${moneyIn(e.currency || d.currency, Math.abs(e.amount), true)}`));
       }
       if (i === g.lowest) {
         kids.push(h('div', {class: 'rp-hev low'}, h('i'), `Expected balance on ${fmtDate(d.lowest.date)} · ${money(d.lowest.balance)}`));
