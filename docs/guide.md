@@ -683,8 +683,10 @@ The Reports pages are drawn from one module, `src/hermes_finance/reports.py`, on
   `add` puts it in the line. A regular series can still be suggested when an unusually large payment shares its
   merchant. Under **Manage inflows**, select a merchant and account to use it as a paycheck, and leave **Exclude
   outliers** on to estimate regular pay without exceptional deposits. The forecast still needs enough history to
-  infer a cadence; choosing a merchant does not change any transaction. Use **Add planned inflow** for a one-off
-  deposit: enter its label, date, positive amount and cash account. The inflow counts once, if its account is selected
+  infer a cadence; choosing a merchant does not change any transaction. An unusually large deposit close to payday
+  might be a bonus or include regular pay. Forecast flags the uncertain payday without counting it again and keeps
+  the regular schedule. If that paycheck is still due, use **Add planned inflow** to include it. Use the same control
+  for any one-off deposit: enter its label, date, positive amount and cash account. It counts once, if the account is selected
   and the date is in the window. When the deposit posts, use **Match to deposit** and confirm a transaction in the
   same account and currency. The plan stays visible with the expected and actual deposit, but stops contributing to
   the forecast. A deposit can fulfill only one plan. Choose **Unmatch** to undo a link; the bank transaction is never

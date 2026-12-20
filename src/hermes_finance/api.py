@@ -781,6 +781,9 @@ def category_groups(conn: sqlite3.Connection, params: dict[str, str] | None = No
 SETTING_KEYS = ("chart_excluded_categories", "networth_excluded", "excluded_accounts",
                 "reports_paychecks", "reports_forecast_accounts", reports.PAYCHECK_OVERRIDES_SETTING,
                 reports.PLANNED_INFLOWS_SETTING)
+_FORECAST_SETTING_READERS = {reports.PAYCHECK_SETTING: reports.paycheck_answers,
+                             reports.PAYCHECK_OVERRIDES_SETTING: reports.paycheck_overrides,
+                             reports.PLANNED_INFLOWS_SETTING: reports.planned_inflows}
 MAX_EXCLUDED = 50
 
 
@@ -839,6 +842,60 @@ def _chart_setting(conn: sqlite3.Connection, value: Any) -> list[str]:
     return out
 
 
+def _save_forecast_settings(conn: sqlite3.Connection, writes: dict[str, Any], snapshot: dict[str, Any],
+                            today: date) -> None:
+    answers_key, overrides_key, plans_key = (
+        reports.PAYCHECK_SETTING, reports.PAYCHECK_OVERRIDES_SETTING, reports.PLANNED_INFLOWS_SETTING)
+    cleaners = {answers_key: reports.clean_paycheck_answers, overrides_key: reports.clean_paycheck_overrides,
+                plans_key: lambda value: reports.clean_planned_inflows(conn, value, today)}
+    # HTTP callers lock before reading; in-process callers can already have a transaction.
+    outer = conn.in_transaction
+    conn.execute("SAVEPOINT forecast_settings" if outer else "BEGIN IMMEDIATE")
+    try:
+        for key, expected in snapshot.items():
+            if _FORECAST_SETTING_READERS[key](conn) != expected:
+                raise ApiError("Forecast settings changed elsewhere. Try again.", 409, field=key)
+        clean = {}
+        for key, value in writes.items():
+            try:
+                clean[key] = cleaners[key](value)
+            except reports.ReportError as e:
+                raise ApiError(str(e), field=key) from None
+        revoked = {}
+        if overrides_key in clean:
+            removed = reports.paycheck_overrides(conn).keys() - clean[overrides_key].keys()
+            if removed:
+                # An override supersedes an old answer. Removing it must not re-enable a prior Add.
+                answers = clean.get(answers_key)
+                if answers is None:
+                    answers = reports.paycheck_answers(conn)
+                revoked = {key: "omit" for key in removed if answers.get(key) == "add"}
+                if revoked:
+                    clean[answers_key] = {**answers, **revoked}
+        # The report settings helpers commit independently; use one upsert here to keep removal and revocation atomic.
+        stamp = now()
+        rows = {key: json.dumps(value, sort_keys=key == answers_key) for key, value in clean.items()}
+        if revoked:
+            # 'omit' is one byte longer than 'add'. Compact the map so removing a source at the cap is still safe.
+            rows[answers_key] = json.dumps(clean[answers_key], sort_keys=True, separators=(",", ":"))
+            if len(rows[answers_key]) > reports.PAYCHECK_SETTING_MAX_BYTES:
+                raise ApiError("The saved paycheck answers are too large to update", field=answers_key)
+        conn.executemany("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
+                         "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                         [(key, value, stamp) for key, value in rows.items()])
+        if outer:
+            conn.execute("RELEASE forecast_settings")
+        else:
+            conn.commit()
+    except BaseException:
+        if not outer:
+            conn.rollback()
+        elif conn.in_transaction:
+            conn.execute("ROLLBACK TO forecast_settings")
+            conn.execute("RELEASE forecast_settings")
+        raise
+
+
 def save_settings(conn: sqlite3.Connection, data: dict[str, Any], *, today: date | None = None) -> dict[str, Any]:
     """{"chart_excluded_categories": [category, ...], "networth_excluded": [account id, ...],
     "excluded_accounts": [account id, ...], "reports_paychecks": {source key: "add" | "omit"},
@@ -851,12 +908,23 @@ def save_settings(conn: sqlite3.Connection, data: dict[str, Any], *, today: date
     current account is kept, and the answer reports the ones that resolve to no account in `unresolved`.
     reports_paychecks / reports_forecast_accounts (0.5 B2): the Reports pages' answers. A paycheck answer is keyed by
     the source key `reports.detected_paychecks` returns (account | currency | label), never a bare label; the account
-    list keeps only eligible cash accounts. Both come back in the Settings payload."""
+    list keeps only eligible cash accounts. Both come back in the Settings payload.
+    Read-modify-write clients send settings_snapshot with the prior value of each answer, override or plan collection
+    being written (from GET /api/settings). A stale snapshot rejects the write with 409. Omit it for a full replacement."""
+    snapshot_present = "settings_snapshot" in data
+    snapshot = data.get("settings_snapshot", {})
+    data = {key: value for key, value in data.items() if key != "settings_snapshot"}
     unknown = sorted(set(data) - set(SETTING_KEYS))
     if unknown:
         raise ApiError(f"unknown setting {unknown[0]!r}")
     if not data:
         raise ApiError("a setting is required: " + ", ".join(SETTING_KEYS), field="chart_excluded_categories")
+    forecast_writes = {key: data[key] for key in _FORECAST_SETTING_READERS if key in data}
+    if snapshot_present and (not isinstance(snapshot, dict) or not forecast_writes or snapshot.keys() != forecast_writes.keys()
+                             or any(not isinstance(value, list if key == reports.PLANNED_INFLOWS_SETTING else dict)
+                                    for key, value in snapshot.items())):
+        raise ApiError("settings_snapshot must contain the prior value of each Forecast collection being saved",
+                       field="settings_snapshot")
     chart = _chart_setting(conn, data["chart_excluded_categories"]) if "chart_excluded_categories" in data else None
     ids = data.get("networth_excluded")
     if "networth_excluded" in data:
@@ -872,12 +940,6 @@ def save_settings(conn: sqlite3.Connection, data: dict[str, Any], *, today: date
         if len(policy_ids) > insights.MAX_EXCLUDED_ACCOUNTS:
             raise ApiError(f"excluded_accounts takes at most {insights.MAX_EXCLUDED_ACCOUNTS} ids",
                            field="excluded_accounts")
-    answers = data.get("reports_paychecks")
-    if "reports_paychecks" in data:
-        try:
-            reports.clean_paycheck_answers(answers)       # validated here; written below, like the rest
-        except reports.ReportError as e:
-            raise ApiError(str(e), field="reports_paychecks") from None
     account_ids = data.get("reports_forecast_accounts")
     if "reports_forecast_accounts" in data:
         if not isinstance(account_ids, list) or not all(isinstance(x, str) for x in account_ids):
@@ -886,14 +948,8 @@ def save_settings(conn: sqlite3.Connection, data: dict[str, Any], *, today: date
         if len(account_ids) > reports.MAX_FORECAST_ACCOUNTS:
             raise ApiError(f"reports_forecast_accounts takes at most {reports.MAX_FORECAST_ACCOUNTS} ids",
                            field="reports_forecast_accounts")
-    forecast_inputs = {}
-    for key, clean in ((reports.PAYCHECK_OVERRIDES_SETTING, reports.clean_paycheck_overrides),
-                       (reports.PLANNED_INFLOWS_SETTING, lambda value: reports.clean_planned_inflows(conn, value, today or date.today()))):
-        if key in data:
-            try:
-                forecast_inputs[key] = clean(data[key])
-            except reports.ReportError as e:
-                raise ApiError(str(e), field=key) from None
+    if forecast_writes:
+        _save_forecast_settings(conn, forecast_writes, snapshot, today or date.today())
     if chart is not None:  # everything is validated by now: all are saved, or (a 400 above) none
         with conn:
             conn.execute("INSERT INTO settings (key, value, updated_at) VALUES ('chart_excluded_categories', ?, ?) "
@@ -902,16 +958,9 @@ def save_settings(conn: sqlite3.Connection, data: dict[str, Any], *, today: date
     dropped = insights.save_networth_excluded(conn, ids)[1] if ids is not None else []
     if policy_ids is not None:
         insights.save_excluded_accounts(conn, policy_ids)
-    if "reports_paychecks" in data:
-        try:
-            reports.save_paycheck_answers(conn, answers)
-        except reports.ReportError as e:   # unreachable: validated above
-            raise ApiError(str(e), field="reports_paychecks") from None
     account_dropped: list[str] = []
     if "reports_forecast_accounts" in data:
         account_dropped = reports.save_forecast_accounts(conn, account_ids)["dropped"]
-    for key, value in forecast_inputs.items():
-        reports._write_setting(conn, key, json.dumps(value))
     out = settings(conn)
     if account_dropped:
         out["reports_accounts_dropped"] = account_dropped

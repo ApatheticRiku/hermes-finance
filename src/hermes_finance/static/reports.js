@@ -734,9 +734,9 @@
     // Merge into the saved map instead of rebuilding it from the sources detected now: an answer already saved for a
     // source that is not detected this month (or another currency's) must survive the tap (reviewer round 1, security L3).
     api('/api/settings').then((st) => {
-      const answers = {...((st && st.reports_paychecks) || {})};
-      answers[src.key] = answer;
-      return post('/api/settings', {reports_paychecks: answers});
+      const previous = st.reports_paychecks;
+      return post('/api/settings', {reports_paychecks: {...previous, [src.key]: answer},
+        settings_snapshot: {reports_paychecks: previous}});
     }).then(() => { toast(answer === 'add' ? 'Added to the line' : 'Left out'); route({keepToast: true}); })
       .catch((e) => toast(e.message))
       .finally(() => { REP.busy = false; });

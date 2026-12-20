@@ -643,8 +643,9 @@ def _write_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
 
 
 def _forecast_input(conn: sqlite3.Connection, key: str) -> Any:
-    row = conn.execute("SELECT value FROM settings WHERE key = ? AND LENGTH(CAST(value AS BLOB)) <= ?",
-                       (key, FORECAST_INPUT_BYTES)).fetchone()
+    row = conn.execute("SELECT value FROM settings WHERE key = ? AND LENGTH(value) <= ? "
+                       "AND LENGTH(CAST(value AS BLOB)) <= 4 * ?",
+                       (key, FORECAST_INPUT_BYTES, FORECAST_INPUT_BYTES)).fetchone()
     try:
         return json.loads(row[0]) if row else None
     except (ValueError, TypeError, RecursionError):
@@ -836,7 +837,7 @@ def detected_paychecks(conn: sqlite3.Connection, today: date,
         history = [(date.fromisoformat(d["date"]), _r(-d["amount"])) for d in deposits]
         if any(a <= 0 for _, a in history):
             continue
-        observed_days = {d for d, _ in history}
+        observed = history
         cadence = _paycheck_cadence(history)
         if mode is True or (mode is None and (cadence not in PAYCHECK_CADENCES
                                              or not insights._stable([a for _, a in history]))):
@@ -849,24 +850,30 @@ def detected_paychecks(conn: sqlite3.Connection, today: date,
             continue
         days, amounts = zip(*history)
         last = days[-1]
+        amount = _r(statistics.median(amounts[-3:]))
+        large_days = {d for d, a in observed if d > last and a > amount}
         step = insights.NOMINAL_DAYS[cadence]
         anchor = insights._month_anchor(days) if cadence in billcal.STEP_MONTHS else None
         nxt = (billcal._add_months_day(last, billcal.STEP_MONTHS[cadence], anchor) if anchor is not None
                else last + timedelta(days=step))
-        if (today - nxt).days > insights.NOMINAL_DAYS[cadence]:   # missed a whole extra cycle: it stopped
-            continue
-        # A bonus combined with payroll on its due date already landed; do not project that cycle again.
-        while nxt in observed_days:
+        review = None
+        # shortcut: a large deposit within two days could include payroll; add per-cycle confirmation if users need
+        # to resolve this in place. Omit the disputed cycle, but don't silently mark it paid or change the cadence.
+        while any(abs((d - nxt).days) <= 2 for d in large_days):
+            review = nxt.isoformat()
             nxt = billcal._cycle(nxt, cadence, 1, anchor or nxt.day)
+        if (today - nxt).days > step:   # missed a whole extra cycle: it stopped
+            continue
         choice["detected"] = True
         sources.append({
             "key": source_key,
             "key_label": key,
             "label": label,
-            "amount": _r(statistics.median(amounts[-3:])),
+            "amount": amount,
             "cadence": cadence, "cadence_label": insights.CADENCE_LABELS[cadence],
             "last_date": last.isoformat(), "next_expected": nxt.isoformat(),
             **({"anchor_day": anchor} if anchor is not None else {}),
+            **({"payday_needs_review": review} if review else {}),
             "days_until": (nxt - today).days, "count": len(history),
             "account_id": account_id,
             "answer": "add" if source_key in overrides else answers.get(source_key),
@@ -1026,6 +1033,9 @@ def forecast(conn: sqlite3.Connection, today: date, days: int = FORECAST_DAYS,
                             "this line; it stays out until you add the account")
             continue
         included.append(src["key"])
+        if review := src.get("payday_needs_review"):
+            warnings.append(f"{src['label']}: check whether the large deposit near {review} included your paycheck. "
+                            "That payday is not projected. If the paycheck is still due, add it as a planned inflow.")
         item = {"last_date": src["last_date"], "next_expected": src["next_expected"], "cadence": src["cadence"],
                 "status": "ok", **({"anchor_day": src["anchor_day"]} if "anchor_day" in src else {})}
         for occ in _in_window(item, start, end, today):

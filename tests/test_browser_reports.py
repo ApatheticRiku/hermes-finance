@@ -550,7 +550,8 @@ def test_forecast_planned_inflow_can_be_added_edited_and_deleted(tmp_path):
 
 
 @pytest.mark.parametrize("width", [1440, 360])
-def test_forecast_manual_deposit_match_comparison_and_undo(tmp_path, width):
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_forecast_manual_deposit_match_comparison_and_undo(tmp_path, width, theme):
     path = tmp_path / "matched-inflow.sqlite"
     deposit_id = "example-refund"
     plan = {"label": "Workshop refund", "date": "2026-11-20", "amount": 127.43, "account_id": "acc_nova_chk"}
@@ -577,14 +578,22 @@ def test_forecast_manual_deposit_match_comparison_and_undo(tmp_path, width):
     def settings():
         return server.api("/api/settings")["reports_planned_inflows"]
 
+    def check_layout(b, selector):
+        assert b.js(f"document.querySelector({json.dumps(selector)})?.getBoundingClientRect().height > 0")
+        layout = b.js(f"{audit_layout.CHECK_JS}('inflows')")
+        assert layout["seen"]["escape"] > 0
+        assert not layout["violations"], json.dumps(layout["violations"], indent=2)
+
     try:
         with Chrome() as b:
             b.pin_clock(TODAY)
             b.size(width, 900, mobile=width < 1024)
             url = f"{server.url}/#/reports?view=forecast"
             b.goto(url)
+            b.js(f"window.HFTheme.set({json.dumps(theme)})")
             assert b.until(projected)
             tap(b, ".rp-inflow-manager > summary")
+            check_layout(b, ".rp-inflow-manager[open]")
             assert b.js(f"document.querySelector('{first_match}')?.getAttribute('aria-label')?.startsWith('Match Workshop refund')"), (
                 'The planned row needs a Match action with its inflow name')
             tap(b, first_match)
@@ -606,17 +615,11 @@ def test_forecast_manual_deposit_match_comparison_and_undo(tmp_path, width):
             assert not b.js(f"document.querySelector('{confirm}').disabled")
             assert not settings()[0].get("matched_transaction_id")
             assert b.js(projected)
-            if width < 1024:
-                for theme in ("light", "dark"):
-                    b.js(f"document.documentElement.dataset.theme = '{theme}'")
-                    assert b.js("""[...document.querySelectorAll('.rp-plan-match-form .inp, .rp-plan-match-form button:not([hidden])')]
-                      .every(el => { const r = el.getBoundingClientRect();
-                        return r.width >= 44 && r.height >= 44 && r.left >= 0 && r.right <= innerWidth; })""")
-                    assert b.js("document.documentElement.scrollWidth <= innerWidth + 1")
+            check_layout(b, ".rp-plan-match-form")
             if os.environ.get("REPORTS_SHOTS"):
                 SHOTS.mkdir(parents=True, exist_ok=True)
                 b.js("document.querySelector('.rp-plan-match-form').scrollIntoView({block: 'center', behavior: 'instant'})")
-                b.screenshot(SHOTS / f"reports-inflow-match-{width}.png")
+                b.screenshot(SHOTS / f"reports-inflow-match-{theme}-{width}.png")
             tap(b, confirm)
             assert b.until(f"document.activeElement.matches('{first_unmatch}')")
             received = b.js(f"document.querySelector('{first_row}').innerText")
@@ -624,11 +627,12 @@ def test_forecast_manual_deposit_match_comparison_and_undo(tmp_path, width):
                 "Received", "Expected", "Actual", "Nov 20", "Nov 14", "$127.43", "$120.25", "Example refund"))
             if os.environ.get("REPORTS_SHOTS"):
                 b.js(f"document.querySelector('{first_row}').scrollIntoView({{block: 'center', behavior: 'instant'}})")
-                b.screenshot(SHOTS / f"reports-inflow-received-{width}.png")
+                b.screenshot(SHOTS / f"reports-inflow-received-{theme}-{width}.png")
             assert not b.js(projected)
             assert settings()[0]["matched_transaction_id"] == deposit_id
 
             tap(b, first_edit)
+            check_layout(b, ".rp-plan-form")
             tap(b, ".rp-plan-form button[type=submit]")
             assert b.until("!document.querySelector('.rp-plan-form')")
             assert settings()[0]["matched_transaction_id"] == deposit_id
@@ -651,6 +655,7 @@ def test_forecast_manual_deposit_match_comparison_and_undo(tmp_path, width):
                 assert 'Needs review' in text and 'Deposit unavailable' in text and '$120.25' not in text
                 assert not b.js(projected)
             tap(b, first_unmatch)
+            check_layout(b, ".rp-plan-unmatch-form")
             assert settings()[0]["matched_transaction_id"] == deposit_id
             tap(b, ".rp-plan-unmatch-form button[type=submit]")
             assert b.until(f"document.activeElement.matches('{first_match}')")
@@ -668,16 +673,17 @@ def test_forecast_manual_deposit_match_comparison_and_undo(tmp_path, width):
 
 def test_forecast_paycheck_override_saves_the_outlier_choice_and_can_be_removed(tmp_path):
     path = tmp_path / "paycheck-override.sqlite"
+    key = "acc_nova_chk|USD|example workshop"
     with db.connect(path) as conn:
         demo_data.build(conn, today=TODAY)
-        for i, day in enumerate(("2026-10-25", "2026-11-08")):
+        for i, day in enumerate(("2026-09-27", "2026-10-11", "2026-10-25", "2026-11-08")):
             conn.execute("""INSERT INTO transactions (transaction_id, account_id, item_id, date, name, merchant_name,
                               amount, iso_currency, pfc_primary, pfc_detailed, first_seen_at, updated_at)
                             VALUES (?, 'acc_nova_chk', 'demo_nova', ?, 'Example Workshop', 'Example Workshop',
                                     -473.87, 'USD', 'INCOME', 'INCOME_WAGES', ?, ?)""",
                          (f"manual-inflow-{i}", day, day, day))
+    reports.save_paycheck_answers(conn, {key: "add"})
     conn.close()
-    key = "acc_nova_chk|USD|example workshop"
     server = Server(path, today=TODAY)
     try:
         with Chrome() as b:
@@ -686,6 +692,7 @@ def test_forecast_paycheck_override_saves_the_outlier_choice_and_can_be_removed(
             b.goto(f"{server.url}/#/reports?view=forecast")
             b.settled()
             assert b.js("document.querySelector('.rp-inflow-manager > summary') !== null")
+            assert b.js("document.querySelector('.rp-lists').innerText.includes('Example Workshop')")
             tap(b, ".rp-inflow-manager > summary")
             tap(b, ".rp-pay-add")
             b.js(f"document.querySelector('.rp-pay-form select').value = {json.dumps(key)}")
@@ -694,8 +701,6 @@ def test_forecast_paycheck_override_saves_the_outlier_choice_and_can_be_removed(
             tap(b, ".rp-pay-form button[type=submit]")
             assert b.until("document.querySelector('.rp-pay-edit') !== null")
             assert server.api("/api/settings")["reports_paycheck_overrides"] == {key: True}
-            assert "Not enough history to project" in b.js("document.querySelector('.rp-inflow-manager[open]').innerText")
-            assert b.js("document.querySelector('.rp-lists').innerText.includes('Example Workshop')") is False
 
             tap(b, ".rp-pay-edit")
             tap(b, ".rp-pay-form input[type=checkbox]")
@@ -707,6 +712,8 @@ def test_forecast_paycheck_override_saves_the_outlier_choice_and_can_be_removed(
             tap(b, ".rp-pay-remove")
             assert b.until("document.querySelector('.rp-inflow-manager[open] .rp-pay-add') && !document.querySelector('.rp-pay-edit')")
             assert server.api("/api/settings")["reports_paycheck_overrides"] == {}
+            assert b.js("document.querySelector('.rp-lists').innerText.includes('Example Workshop')") is False
+            assert server.api("/api/settings")["reports_paychecks"] == {key: "omit"}
             assert b.problems() == [], b.problems()
     finally:
         server.close()

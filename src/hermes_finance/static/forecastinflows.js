@@ -145,7 +145,8 @@
         try {
           // A currency/window can hide some entries. Merge into the latest complete setting, never the visible subset.
           const settings = await api('/api/settings');
-          await post('/api/settings', {[opts.setting]: update(settings[opts.setting])});
+          const current = settings[opts.setting];
+          await post('/api/settings', {[opts.setting]: update(current), settings_snapshot: {[opts.setting]: current}});
           toast(message);
           await refresh(opts.returnId);
         } catch (e) {

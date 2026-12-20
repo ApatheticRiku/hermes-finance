@@ -1,11 +1,12 @@
 """Forecast-only inflows are independent of imported history and account selection."""
 
+import sqlite3
 from datetime import date, timedelta
 
 import pytest
 
-from hermes_finance import api, reports, reports_page
-from test_reports_numbers import TODAY, _txn, books  # noqa: F401
+from hermes_finance import api, db, reports, reports_page
+from test_reports_numbers import TODAY, TS, _account, _txn, books  # noqa: F401
 
 
 def _payroll(books, amounts, *, account="acc_chk"):
@@ -32,6 +33,30 @@ def test_recurring_payroll_survives_bonus_without_forecasting_it(books):
     added = reports.forecast(books, date_before_bonus, paychecks={key: "add"})
     assert _events(added, "paycheck") == _events(before, "paycheck") == [("2026-11-26", 1300), ("2026-12-10", 1300)]
     assert books.execute("SELECT category FROM v_transactions WHERE transaction_id='bonus'").fetchone()[0] == "Income"
+
+
+@pytest.mark.parametrize(("posted", "forecast_day", "events"), [
+    # A standalone bonus on payday is not proof that pay landed. Call out the ambiguity.
+    ("2026-11-12", TODAY, [("2026-11-26", 1300), ("2026-12-10", 1300)]),
+    # A combined payment can arrive early; don't add an overdue duplicate to the opening balance.
+    ("2026-11-11", TODAY, [("2026-11-26", 1300), ("2026-12-10", 1300)]),
+    # A recent ambiguous payday should not make the whole source disappear as stale.
+    ("2026-11-12", date(2026, 11, 27), [("2026-11-27", 1300), ("2026-12-10", 1300), ("2026-12-24", 1300)]),
+])
+def test_large_deposit_near_payday_flags_only_that_cycle(books, posted, forecast_day, events):
+    key = _payroll(books, [1300] * 4)
+    _txn(books, "large_deposit", posted, -5000, "Example Payroll", "wages")
+    payload = reports.forecast(books, forecast_day, paychecks={key: "add"})
+    src = next(s for s in payload["paychecks"]["detected"] if s["key"] == key)
+    assert src["last_date"] == "2026-10-29"
+    assert src["payday_needs_review"] == "2026-11-12"
+    assert any("check whether" in w and "Example Payroll" in w for w in payload["warnings"])
+    assert _events(payload, "paycheck") == events
+    # Once the separate regular check arrives, the schedule doesn't need a warning for that cycle.
+    _txn(books, "regular_deposit", "2026-11-12", -1300, "Example Payroll", "wages")
+    resolved = reports.forecast(books, TODAY, paychecks={key: "add"})
+    assert "payday_needs_review" not in next(s for s in resolved["paychecks"]["detected"] if s["key"] == key)
+    assert _events(resolved, "paycheck") == [("2026-11-26", 1300), ("2026-12-10", 1300)]
 
 
 def test_manual_source_can_include_or_ignore_outliers_without_duplicate_events(books):
@@ -78,6 +103,21 @@ def test_planned_inflows_are_one_off_forecast_only_and_respect_account_and_windo
     assert edited == saved | {"amount": 21.50}
     assert api.save_settings(books, {"reports_planned_inflows": []})["reports_planned_inflows"] == []
     assert books.execute("SELECT count(*) FROM transactions").fetchone()[0] == baseline
+
+
+def test_forecast_settings_limits_round_trip_in_utf16():
+    with sqlite3.connect(":memory:") as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA encoding = 'UTF-16'")
+        db.init_schema(conn)
+        conn.execute("INSERT INTO items (item_id, institution_id, institution_name, access_token, status, created_at) "
+                     "VALUES ('item_a', 'ins_1', 'Bank', 'tok', 'active', ?)", (TS,))
+        account = "example-checking-" + "x" * 50
+        _account(conn, account, "Checking", "depository", "checking", 2000, 2000)
+        row = {"label": "x" * 120, "date": "2026-11-20", "amount": 42.75, "account_id": account}
+        plans = api.save_settings(conn, {"reports_planned_inflows": [row] * 100})["reports_planned_inflows"]
+        assert len(plans) == 100
+        assert api.settings(conn)["reports_planned_inflows"] == plans
 
 
 def test_planned_inflow_can_match_early_different_deposit_and_unmatch(books):

@@ -520,6 +520,7 @@ const roots = {page: [document.querySelector('main'), document.getElementById('s
   modal: [document.getElementById('sheet')], panel: [document.getElementById('panel')], drawer: [document.getElementById('side')],
   syncp: [document.getElementById('syncp')],
   chat: [document.getElementById('chat')],   // TASK-23: the Ask panel
+  inflows: [document.querySelector('.rp-inflow-manager[open]')],
   txpanel: [document.getElementById('txpanel'), document.querySelector('main')]}[scope]
   .filter(Boolean);
 const shown = (el) => {
