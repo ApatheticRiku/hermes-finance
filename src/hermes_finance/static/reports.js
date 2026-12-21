@@ -668,7 +668,7 @@
       kpi('Net', `${k.net < 0 ? '' : '+'}${money(k.net)}`, k.net < 0 ? RGB.bad : RGB.ok, k.net < 0 ? 'more out than in' : 'to the good'),
       kpi('Available', money(d.available), RGB.acc,
         `expected balance ${money(d.lowest.balance)} on ${fmtDate(d.lowest.date)}`, null, availWhen)));
-    if (waiting.length) out.push(h('div', {class: 'rp-askwrap'}, waiting.map(askCard)));
+    if (waiting.length) out.push(h('div', {class: 'rp-askwrap'}, waiting.map((src) => askCard(src, d.paychecks.versions))));
     const excluded = d.paychecks.excluded_by_account || [];
     if (excluded.length) out.push(h('section', {class: 'card rp-warn'},
       h('h3', {}, h('span', {class: 'hi', style: {'--rgb': RGB.warn}}, glyph('alert')), h('span', {class: 'ttl'}, 'Added, but not in this line')),
@@ -717,26 +717,32 @@
       .finally(() => { REP.busy = false; });
   }
 
-  function askCard(src) {
+  function askCard(src, versions) {
     return h('section', {class: 'card rp-ask', dataset: {paycheck: src.key}},
       h('h3', {}, h('span', {class: 'hi', style: {'--rgb': RGB.warn}}, glyph('card')), h('span', {class: 'ttl'}, 'Possible paycheck found'),
         info('One answer per paycheck source. You can change it later.', '', 'the paycheck question')),
       h('p', {class: 'rp-q'}, h('b', {}, src.label), ` pays about ${money2(src.amount)} ${src.cadence_label} `,
         `(last: ${fmtDate(src.last_date)}) into ${src.account_name || src.account_id}. It is not in the line until you add it.`),
       h('div', {class: 'rp-btns'},
-        h('button', {class: 'btn sm', type: 'button', onclick: () => answerPaycheck(src, 'add')}, 'Add to the line'),
-        h('button', {class: 'btn sm ghost', type: 'button', onclick: () => answerPaycheck(src, 'omit')}, 'Leave it out')));
+        h('button', {class: 'btn sm', type: 'button', onclick: () => answerPaycheck(src, 'add', versions)}, 'Add to the line'),
+        h('button', {class: 'btn sm ghost', type: 'button', onclick: () => answerPaycheck(src, 'omit', versions)}, 'Leave it out')));
   }
 
-  function answerPaycheck(src, answer) {
+  function answerPaycheck(src, answer, before) {
     if (REP.busy) return;
     REP.busy = true;
     // Merge into the saved map instead of rebuilding it from the sources detected now: an answer already saved for a
     // source that is not detected this month (or another currency's) must survive the tap (reviewer round 1, security L3).
     api('/api/settings').then((st) => {
       const previous = st.reports_paychecks;
+      const overrides = st.reports_paycheck_overrides;
+      const latest = st.reports_paycheck_versions;
+      if (previous[src.key] !== undefined || overrides[src.key] !== undefined
+          || (before.sources[src.key] ?? before.floor) !== (latest.sources[src.key] ?? latest.floor)) {
+        throw new Error('This paycheck source changed. Reload Forecast before trying again.');
+      }
       return post('/api/settings', {reports_paychecks: {...previous, [src.key]: answer},
-        settings_snapshot: {reports_paychecks: previous}});
+        settings_snapshot: {reports_paychecks: previous, reports_paycheck_overrides: overrides, reports_paycheck_versions: latest}});
     }).then(() => { toast(answer === 'add' ? 'Added to the line' : 'Left out'); route({keepToast: true}); })
       .catch((e) => toast(e.message))
       .finally(() => { REP.busy = false; });

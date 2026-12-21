@@ -356,7 +356,45 @@ def test_forecast_save_rejects_a_stale_settings_snapshot(app, books, setting, fi
     assert _get(app, path)[1][setting] == saved[setting]
 
 
-@pytest.mark.parametrize("snapshot", [None, [], {}, {"reports_paychecks": []}, {"excluded_accounts": []}])
+@pytest.mark.parametrize("write_answers", [True, False])
+def test_paycheck_save_checks_the_other_collection_without_replacing_it(app, write_answers):
+    path = "/api/settings"
+    answers, overrides = "reports_paychecks", "reports_paycheck_overrides"
+    key = "acc_chk|USD|workshop payroll"
+    write, sibling = (answers, overrides) if write_answers else (overrides, answers)
+    values = {answers: {key: "add"}, overrides: {key: False}}
+    snapshot = {answers: {}, overrides: {}}
+    assert _post(app, path, {sibling: values[sibling]})[0] == 200
+
+    payload = {write: values[write], "settings_snapshot": snapshot}
+    status, result = _post(app, path, payload)
+    assert status == 409, result
+    assert _get(app, path)[1][write] == {}
+
+    snapshot[sibling] = values[sibling]
+    status, result = _post(app, path, payload)
+    assert status == 200, result
+    assert result[write] == values[write] and result[sibling] == values[sibling]
+
+
+def test_forecast_save_rejects_a_source_changed_back_after_snapshot(app):
+    path = "/api/settings"
+    overrides, versions = reports.PAYCHECK_OVERRIDES_SETTING, reports.PAYCHECK_VERSIONS_SETTING
+    _, current = _get(app, path)
+    snapshot = {key: current[key] for key in (overrides, versions)}
+    key = "account|USD|example workshop"
+    assert _post(app, path, {overrides: {key: True}})[0] == 200
+    assert _post(app, path, {overrides: {}})[0] == 200
+    status, _ = _post(app, path, {overrides: {key: False}, "settings_snapshot": snapshot})
+    assert status == 409
+    _, after = _get(app, path)
+    assert after[overrides] == snapshot[overrides]
+    assert after[versions]["sources"][key] > snapshot[versions]["floor"]
+    assert _post(app, path, {versions: snapshot[versions]})[0] == 400
+
+
+@pytest.mark.parametrize("snapshot", [None, [], {}, {"reports_paychecks": []}, {"excluded_accounts": []},
+                                      {"reports_paychecks": {}, "excluded_accounts": []}])
 def test_forecast_save_rejects_invalid_snapshot(app, snapshot):
     status, result = _post(app, "/api/settings", {"reports_paychecks": {}, "settings_snapshot": snapshot})
     assert status == 400 and result["field"] == "settings_snapshot"

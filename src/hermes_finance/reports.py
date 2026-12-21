@@ -61,6 +61,7 @@ PAYCHECK_SETTING = "reports_paychecks"
 PAYCHECK_SETTING_MAX_BYTES = 20_000
 PAYCHECK_SETTING_MAX_ENTRIES = 200
 PAYCHECK_OVERRIDES_SETTING = "reports_paycheck_overrides"
+PAYCHECK_VERSIONS_SETTING = "reports_paycheck_versions"
 PLANNED_INFLOWS_SETTING = "reports_planned_inflows"
 MAX_PLANNED_INFLOWS = 100
 FORECAST_INPUT_BYTES = 50_000
@@ -642,6 +643,11 @@ def _write_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
                      (key, value, now()))
 
 
+def paycheck_versions(conn: sqlite3.Connection) -> dict[str, Any]:
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (PAYCHECK_VERSIONS_SETTING,)).fetchone()
+    return json.loads(row["value"]) if row else {"floor": 0, "sources": {}}
+
+
 def _forecast_input(conn: sqlite3.Connection, key: str) -> Any:
     row = conn.execute("SELECT value FROM settings WHERE key = ? AND LENGTH(value) <= ? "
                        "AND LENGTH(CAST(value AS BLOB)) <= 4 * ?",
@@ -831,7 +837,7 @@ def detected_paychecks(conn: sqlite3.Connection, today: date,
         mode = overrides.get(source_key)
         choice = choices[source_key] = {"key": source_key, "label": label, "account_id": account_id,
                                         "account_name": latest["account_name"], "manual": source_key in overrides,
-                                        "detected": False, "exclude_outliers": mode}
+                                        "detected": False, "exclude_outliers": mode, "saved_answer": answers.get(source_key)}
         if len(deposits) < 3:     # like insights.recurring: 3+ deposits for weekly / every 2 weeks / monthly
             continue
         history = [(date.fromisoformat(d["date"]), _r(-d["amount"])) for d in deposits]
@@ -885,7 +891,7 @@ def detected_paychecks(conn: sqlite3.Connection, today: date,
         if key not in choices:
             account_id, _, label = _source_parts(key)
             choices[key] = {"key": key, "label": label, "account_id": account_id, "account_name": None,
-                            "manual": True, "detected": False, "exclude_outliers": mode}
+                            "manual": True, "detected": False, "exclude_outliers": mode, "saved_answer": answers.get(key)}
     sources.sort(key=lambda s: (s["next_expected"], -s["amount"], s["key"]))
     waiting = [s for s in sources if s["answer"] is None]
     return {"today": today.isoformat(), "currency": display, "count": len(sources),
@@ -997,6 +1003,8 @@ def forecast(conn: sqlite3.Connection, today: date, days: int = FORECAST_DAYS,
         raise ReportError("days must be a whole number")
     if not 1 <= days <= MAX_FORECAST_DAYS:
         raise ReportError(f"days must be between 1 and {MAX_FORECAST_DAYS}, got {days}")
+    # Capture before the answer and override reads so a concurrent change cannot make an old view look current.
+    versions = paycheck_versions(conn) if manage_inflows else None
     table = forecast_accounts(conn)
     chosen = selected_accounts(table, accounts if accounts is not None else forecast_account_choice(conn))
     opening = _r(sum(a["available"] for a in chosen))
@@ -1116,7 +1124,7 @@ def forecast(conn: sqlite3.Connection, today: date, days: int = FORECAST_DAYS,
         "events": events,
         "paychecks": {"detected": found["sources"], "included": included, "excluded_by_account": excluded,
                       "answers_dropped": answers_dropped,
-                      **({"sources": found["choices"]} if manage_inflows else {})},
+                      **({"sources": found["choices"], "versions": versions} if manage_inflows else {})},
         **({"planned_inflows": [r | {"match": _matched_deposit(conn, r, today)}
                                if "matched_transaction_id" in r else r for r in planned]} if manage_inflows else {}),
         "expected": expected,

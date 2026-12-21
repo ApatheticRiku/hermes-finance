@@ -178,6 +178,7 @@ def test_forecast_is_one_answer_on_every_surface(books, ro, app, capsys, days):
     for key in ("view", "account_options", "planned_inflows"):
         page.pop(key)
     page["paychecks"].pop("sources")
+    assert page["paychecks"].pop("versions") == _get(app, "/api/settings")["reports_paycheck_versions"]
     same(page, ref, f"/api/reports/forecast {days}")
     same(_tool(books, "finance_reports_forecast", {"days": days}), ref, f"tool forecast {days}")
     same(_cli(capsys, "reports-forecast", {"days": days}), ref, f"cli forecast {days}")

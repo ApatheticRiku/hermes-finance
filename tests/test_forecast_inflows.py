@@ -85,7 +85,8 @@ def test_manual_source_can_include_or_ignore_outliers_without_duplicate_events(b
     filtered = reports_page.forecast(books, {}, TODAY)
     source = next(s for s in filtered["paychecks"]["sources"] if s["key"] == key)
     assert source == {"key": key, "label": "Example Payroll", "account_id": "acc_chk",
-                      "account_name": "Everyday checking", "manual": True, "detected": True, "exclude_outliers": True}
+                      "account_name": "Everyday checking", "manual": True, "detected": True, "exclude_outliers": True,
+                      "saved_answer": "add"}
     assert _events(filtered, "paycheck") == [("2026-11-26", 1300), ("2026-12-10", 1300)]
     saved = api.save_settings(books, {"reports_paycheck_overrides": {key: False}})
     assert saved["reports_paycheck_overrides"] == {key: False}

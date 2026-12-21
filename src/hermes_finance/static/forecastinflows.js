@@ -146,7 +146,12 @@
           // A currency/window can hide some entries. Merge into the latest complete setting, never the visible subset.
           const settings = await api('/api/settings');
           const current = settings[opts.setting];
-          await post('/api/settings', {[opts.setting]: update(current), settings_snapshot: {[opts.setting]: current}});
+          const snapshot = {[opts.setting]: current};
+          if (opts.setting === PAY) {
+            snapshot.reports_paychecks = settings.reports_paychecks;
+            snapshot.reports_paycheck_versions = settings.reports_paycheck_versions;
+          }
+          await post('/api/settings', {[opts.setting]: update(current, settings), settings_snapshot: snapshot});
           toast(message);
           await refresh(opts.returnId);
         } catch (e) {
@@ -164,18 +169,30 @@
       const merchant = source ? null : control('select', 'source', {required: true},
         option('', 'Choose a merchant and account'), available.map((s) => option(s.key, sourceName(s))));
       const outliers = h('input', {type: 'checkbox', name: 'exclude_outliers', checked: source?.exclude_outliers ?? true});
-      const key = () => source ? source.key : merchant.value;
+      function requireCurrentSource(id, previous, settings) {
+        const rendered = source || available.find((s) => s.key === id);
+        const before = d.paychecks.versions, latest = settings.reports_paycheck_versions;
+        if (!rendered || previous[id] !== source?.exclude_outliers
+            || (settings.reports_paychecks[id] ?? null) !== rendered.saved_answer
+            || (before.sources[id] ?? before.floor) !== (latest.sources[id] ?? latest.floor)) {
+          throw new Error('This paycheck source changed. Reload Forecast before trying again.');
+        }
+      }
       editor(paySlot, origin, {title: source ? `Edit ${source.label}` : 'Add paycheck source', setting: PAY,
         className: 'rp-pay-form', returnId: 'rp-pay-add', focus: merchant || outliers,
         fields: [merchant ? field('Merchant and account', merchant)
           : h('p', {class: 'rp-inflow-note'}, source.account_name || source.account_id),
           h('label', {class: 'rp-inflow-check'}, outliers, 'Exclude outliers (like bonuses)')],
         saveLabel: 'Save source', saved: 'Paycheck source saved', save: () => {
-          const id = key(), value = outliers.checked;
-          return (prev) => ({...prev, [id]: value});
+          const id = source ? source.key : merchant.value, value = outliers.checked;
+          return (prev, settings) => {
+            requireCurrentSource(id, prev, settings);
+            return {...prev, [id]: value};
+          };
         },
         removeClass: 'rp-pay-remove', removeLabel: 'Remove source', removed: 'Paycheck source removed',
-        remove: source ? (prev) => {
+        remove: source ? (prev, settings) => {
+          requireCurrentSource(source.key, prev, settings);
           const remaining = {...prev};
           delete remaining[source.key];
           return remaining;

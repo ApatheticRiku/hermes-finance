@@ -654,7 +654,21 @@ def test_forecast_manual_deposit_match_comparison_and_undo(tmp_path, width, them
             check_layout(b, ".rp-inflow-manager[open]")
             assert b.js(f"document.querySelector('{first_match}')?.getAttribute('aria-label')?.startsWith('Match Workshop refund')"), (
                 'The planned row needs a Match action with its inflow name')
+            retry = width == 1440 and theme == "dark"
+            if retry:
+                b.js("""(() => {
+                  const fetch = window.fetch;
+                  window.fetch = (url, ...args) => {
+                    if (!String(url).startsWith('/api/reports/forecast/inflow-matches?')) return fetch(url, ...args);
+                    window.fetch = fetch;
+                    return Promise.reject(new Error('Synthetic one-time fetch failure'));
+                  };
+                })()""")
             tap(b, first_match)
+            if retry:
+                assert b.until("document.querySelector('.rp-plan-match-form [role=status]')?.innerText.includes('load posted deposits')")
+                assert b.js(f"document.querySelector('{confirm}').disabled")
+                tap(b, ".rp-plan-match-form > button.ghost:not([hidden])")
             assert b.until(f"document.querySelector('{picker} option[value={deposit_id}]') !== null")
             assert b.js(f"document.querySelector('{picker}').value") == ""
             assert b.js(f"document.querySelector('{confirm}').disabled")
@@ -729,9 +743,10 @@ def test_forecast_manual_deposit_match_comparison_and_undo(tmp_path, width, them
         server.close()
 
 
-def test_forecast_paycheck_override_saves_the_outlier_choice_and_can_be_removed(tmp_path):
-    path = tmp_path / "paycheck-override.sqlite"
-    key = "acc_nova_chk|USD|example workshop"
+WORKSHOP_SOURCE = "acc_nova_chk|USD|example workshop"
+
+
+def seed_workshop_payroll(path, *, approved=False, manual=False):
     with db.connect(path) as conn:
         demo_data.build(conn, today=TODAY)
         for i, day in enumerate(("2026-09-27", "2026-10-11", "2026-10-25", "2026-11-08")):
@@ -740,18 +755,35 @@ def test_forecast_paycheck_override_saves_the_outlier_choice_and_can_be_removed(
                             VALUES (?, 'acc_nova_chk', 'demo_nova', ?, 'Example Workshop', 'Example Workshop',
                                     -473.87, 'USD', 'INCOME', 'INCOME_WAGES', ?, ?)""",
                          (f"manual-inflow-{i}", day, day, day))
-    reports.save_paycheck_answers(conn, {key: "add"})
+    if approved:
+        reports.save_paycheck_answers(conn, {WORKSHOP_SOURCE: "add"})
+    if manual:
+        api.save_settings(conn, {"reports_paycheck_overrides": {WORKSHOP_SOURCE: True}}, today=TODAY)
     conn.close()
+
+
+@pytest.mark.parametrize("width", [360, 1440])
+def test_forecast_paycheck_override_saves_the_outlier_choice_and_can_be_removed(tmp_path, width):
+    path = tmp_path / "paycheck-override.sqlite"
+    key = WORKSHOP_SOURCE
+    seed_workshop_payroll(path, approved=True)
     server = Server(path, today=TODAY)
     try:
         with Chrome() as b:
             b.pin_clock(TODAY)
-            b.size(1440, 900)
+            b.size(width, 900, mobile=width < 500)
             b.goto(f"{server.url}/#/reports?view=forecast")
             b.settled()
             assert b.js("document.querySelector('.rp-inflow-manager > summary') !== null")
             assert b.js("document.querySelector('.rp-lists').innerText.includes('Example Workshop')")
             tap(b, ".rp-inflow-manager > summary")
+            tap(b, ".rp-inflow-manager > summary")
+            assert not b.js("document.querySelector('.rp-inflow-manager').open")
+            tap(b, ".rp-inflow-manager > summary")
+            tap(b, ".rp-pay-add")
+            tap(b, ".rp-pay-form .rp-inflow-actions button.ghost")
+            assert b.js("document.activeElement.matches('.rp-pay-add')")
+            assert server.api("/api/settings")["reports_paycheck_overrides"] == {}
             tap(b, ".rp-pay-add")
             b.js(f"document.querySelector('.rp-pay-form select').value = {json.dumps(key)}")
             assert b.js("document.querySelector('.rp-pay-form input[type=checkbox]').checked")
@@ -773,6 +805,95 @@ def test_forecast_paycheck_override_saves_the_outlier_choice_and_can_be_removed(
             assert b.js("document.querySelector('.rp-lists').innerText.includes('Example Workshop')") is False
             assert server.api("/api/settings")["reports_paychecks"] == {key: "omit"}
             assert b.problems() == [], b.problems()
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("action", ["save-after-remove", "remove-after-edit", "add-after-add", "add-after-answer",
+                                    "answer-after-answer", "answer-after-override", "edit-after-unrelated",
+                                    "add-after-add-and-remove", "answer-after-add-and-remove",
+                                    "add-omitted-after-add-and-remove", "save-after-remove-and-readd"])
+def test_forecast_stale_paycheck_actions_preserve_newer_decisions(tmp_path, action):
+    path = tmp_path / "paycheck-conflict.sqlite"
+    key, other = WORKSHOP_SOURCE, "acc_nova_chk|USD|other employer"
+    overrides, answers = "reports_paycheck_overrides", "reports_paychecks"
+    readded = action == "save-after-remove-and-readd"
+    manual = readded or action in {"save-after-remove", "remove-after-edit", "edit-after-unrelated"}
+    added_then_removed = action.endswith("add-and-remove")
+    omitted = action.startswith("add-omitted-")
+    seed_workshop_payroll(path, approved=manual and not readded, manual=manual)
+    if omitted:
+        with db.connect(path) as conn:
+            api.save_settings(conn, {answers: {key: "omit"}}, today=TODAY)
+        conn.close()
+    server = Server(path, today=TODAY)
+    try:
+        with Chrome() as stale, Chrome() as current:
+            card = ".rp-ask[data-paycheck=" + json.dumps(key) + "]"
+            for b in (stale, current):
+                b.pin_clock(TODAY)
+                b.size(1440, 900)
+                b.goto(f"{server.url}/#/reports?view=forecast")
+                tap(b, ".rp-inflow-manager > summary")
+
+            def open_source(b, edit=manual):
+                tap(b, ".rp-pay-edit" if edit else ".rp-pay-add")
+                if not edit:
+                    b.js(f"document.querySelector('.rp-pay-form select').value = {json.dumps(key)}")
+
+            if action.startswith("answer-"):
+                assert stale.js(f"document.querySelector({json.dumps(card)}) !== null")
+            else:
+                open_source(stale)
+
+            if action in {"add-after-answer", "answer-after-answer"}:
+                tap(current, card + " .rp-btns button.ghost")
+                assert current.until("document.querySelector('#toast.on')?.textContent === 'Left out'")
+            elif action == "edit-after-unrelated":
+                with db.connect(path) as conn:
+                    api.save_settings(conn, {overrides: {key: True, other: False}}, today=TODAY)
+                conn.close()
+            else:
+                open_source(current)
+                if action == "save-after-remove" or readded:
+                    tap(current, ".rp-pay-remove")
+                else:
+                    tap(current, ".rp-pay-form input[type=checkbox]")
+                    tap(current, ".rp-pay-form button[type=submit]")
+                assert current.until("!document.querySelector('.rp-pay-form')")
+                if added_then_removed:
+                    tap(current, ".rp-pay-edit")
+                    tap(current, ".rp-pay-remove")
+                    assert current.until("!document.querySelector('.rp-pay-form')")
+                if readded:
+                    open_source(current, edit=False)
+                    tap(current, ".rp-pay-form button[type=submit]")
+                    assert current.until("!document.querySelector('.rp-pay-form')")
+
+            saved = server.api("/api/settings")
+            if action.startswith("answer-"):
+                tap(stale, card + " .rp-btns button:not(.ghost)")
+            elif action == "remove-after-edit":
+                tap(stale, ".rp-pay-remove")
+            else:
+                if action == "edit-after-unrelated":
+                    tap(stale, ".rp-pay-form input[type=checkbox]")
+                tap(stale, ".rp-pay-form button[type=submit]")
+
+            if action == "edit-after-unrelated":
+                assert stale.until("!document.querySelector('.rp-pay-form')")
+                assert server.api("/api/settings")[overrides] == {key: False, other: False}
+            else:
+                error = "#toast.on" if action.startswith("answer-") else "#rp-inflow-error"
+                assert stale.until(f"document.querySelector('{error}')?.textContent.includes('This paycheck source changed')")
+                assert server.api("/api/settings")[overrides] == saved[overrides]
+            assert server.api("/api/settings")[answers] == saved[answers]
+            if added_then_removed:
+                assert saved[answers] == ({key: "omit"} if omitted else {}) and saved[overrides] == {}
+                open_source(current)
+                tap(current, ".rp-pay-form button[type=submit]")
+                assert current.until("document.querySelector('.rp-pay-edit') !== null")
+                assert server.api("/api/settings")[overrides] == {key: True}
     finally:
         server.close()
 

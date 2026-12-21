@@ -797,7 +797,8 @@ def chart_excluded(conn: sqlite3.Connection) -> list[str]:
 
 
 def settings(conn: sqlite3.Connection, params: dict[str, str] | None = None, today: date | None = None) -> dict[str, Any]:
-    return {"chart_excluded_categories": chart_excluded(conn), "fixed_categories": list(insights.FIXED_CATEGORIES),
+    return {reports.PAYCHECK_VERSIONS_SETTING: reports.paycheck_versions(conn),
+            "chart_excluded_categories": chart_excluded(conn), "fixed_categories": list(insights.FIXED_CATEGORIES),
             "networth_excluded": insights.networth_excluded(conn),
             "excluded_accounts": insights.excluded_accounts(conn),
             "reports_paychecks": reports.paycheck_answers(conn),          # 0.5 B2: one answer per paycheck source
@@ -846,14 +847,16 @@ def _save_forecast_settings(conn: sqlite3.Connection, writes: dict[str, Any], sn
                             today: date) -> None:
     answers_key, overrides_key, plans_key = (
         reports.PAYCHECK_SETTING, reports.PAYCHECK_OVERRIDES_SETTING, reports.PLANNED_INFLOWS_SETTING)
+    versions_key = reports.PAYCHECK_VERSIONS_SETTING
     cleaners = {answers_key: reports.clean_paycheck_answers, overrides_key: reports.clean_paycheck_overrides,
                 plans_key: lambda value: reports.clean_planned_inflows(conn, value, today)}
     # HTTP callers lock before reading; in-process callers can already have a transaction.
     outer = conn.in_transaction
     conn.execute("SAVEPOINT forecast_settings" if outer else "BEGIN IMMEDIATE")
     try:
+        readers = _FORECAST_SETTING_READERS | {versions_key: reports.paycheck_versions}
         for key, expected in snapshot.items():
-            if _FORECAST_SETTING_READERS[key](conn) != expected:
+            if readers[key](conn) != expected:
                 raise ApiError("Forecast settings changed elsewhere. Try again.", 409, field=key)
         clean = {}
         for key, value in writes.items():
@@ -861,9 +864,14 @@ def _save_forecast_settings(conn: sqlite3.Connection, writes: dict[str, Any], sn
                 clean[key] = cleaners[key](value)
             except reports.ReportError as e:
                 raise ApiError(str(e), field=key) from None
+        previous: dict[str, dict[str, Any]] = {}
+        if answers_key in clean:
+            previous[answers_key] = reports.paycheck_answers(conn)
+        if overrides_key in clean:
+            previous[overrides_key] = reports.paycheck_overrides(conn)
         revoked = {}
         if overrides_key in clean:
-            removed = reports.paycheck_overrides(conn).keys() - clean[overrides_key].keys()
+            removed = previous[overrides_key].keys() - clean[overrides_key].keys()
             if removed:
                 # An override supersedes an old answer. Removing it must not re-enable a prior Add.
                 answers = clean.get(answers_key)
@@ -871,6 +879,7 @@ def _save_forecast_settings(conn: sqlite3.Connection, writes: dict[str, Any], sn
                     answers = reports.paycheck_answers(conn)
                 revoked = {key: "omit" for key in removed if answers.get(key) == "add"}
                 if revoked:
+                    previous.setdefault(answers_key, answers)
                     clean[answers_key] = {**answers, **revoked}
         # The report settings helpers commit independently; use one upsert here to keep removal and revocation atomic.
         stamp = now()
@@ -880,6 +889,18 @@ def _save_forecast_settings(conn: sqlite3.Connection, writes: dict[str, Any], sn
             rows[answers_key] = json.dumps(clean[answers_key], sort_keys=True, separators=(",", ":"))
             if len(rows[answers_key]) > reports.PAYCHECK_SETTING_MAX_BYTES:
                 raise ApiError("The saved paycheck answers are too large to update", field=answers_key)
+        changed = {source for key, before in previous.items() for source in before.keys() | clean[key].keys()
+                   if before.get(source) != clean[key].get(source)}
+        if changed:
+            versions = reports.paycheck_versions(conn)
+            sources, floor = versions["sources"], versions["floor"]
+            version = max(sources.values(), default=floor) + 1
+            sources.update(dict.fromkeys(changed, version))
+            # Bound old source versions; evicted entries advance the default rather than making old forms valid again.
+            oldest = sorted(sources, key=sources.__getitem__)[:-reports.PAYCHECK_SETTING_MAX_ENTRIES]
+            for source in oldest:
+                floor = sources.pop(source)
+            rows[versions_key] = json.dumps({"floor": floor, "sources": sources})
         conn.executemany("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
                          "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                          [(key, value, stamp) for key, value in rows.items()])
@@ -910,7 +931,9 @@ def save_settings(conn: sqlite3.Connection, data: dict[str, Any], *, today: date
     the source key `reports.detected_paychecks` returns (account | currency | label), never a bare label; the account
     list keeps only eligible cash accounts. Both come back in the Settings payload.
     Read-modify-write clients send settings_snapshot with the prior value of each answer, override or plan collection
-    being written (from GET /api/settings). A stale snapshot rejects the write with 409. Omit it for a full replacement."""
+    being written (from GET /api/settings), plus any collections it depends on and the read-only paycheck versions
+    when applicable. A stale snapshot
+    rejects the write with 409. Omit it for a full replacement."""
     snapshot_present = "settings_snapshot" in data
     snapshot = data.get("settings_snapshot", {})
     data = {key: value for key, value in data.items() if key != "settings_snapshot"}
@@ -920,10 +943,12 @@ def save_settings(conn: sqlite3.Connection, data: dict[str, Any], *, today: date
     if not data:
         raise ApiError("a setting is required: " + ", ".join(SETTING_KEYS), field="chart_excluded_categories")
     forecast_writes = {key: data[key] for key in _FORECAST_SETTING_READERS if key in data}
-    if snapshot_present and (not isinstance(snapshot, dict) or not forecast_writes or snapshot.keys() != forecast_writes.keys()
+    snapshot_keys = _FORECAST_SETTING_READERS.keys() | {reports.PAYCHECK_VERSIONS_SETTING}
+    if snapshot_present and (not isinstance(snapshot, dict) or not forecast_writes
+                             or not forecast_writes.keys() <= snapshot.keys() <= snapshot_keys
                              or any(not isinstance(value, list if key == reports.PLANNED_INFLOWS_SETTING else dict)
                                     for key, value in snapshot.items())):
-        raise ApiError("settings_snapshot must contain the prior value of each Forecast collection being saved",
+        raise ApiError("settings_snapshot must contain prior Forecast values, including each collection being saved",
                        field="settings_snapshot")
     chart = _chart_setting(conn, data["chart_excluded_categories"]) if "chart_excluded_categories" in data else None
     ids = data.get("networth_excluded")

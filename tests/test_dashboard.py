@@ -685,6 +685,7 @@ def test_chart_exclusions_round_trip_and_persist(dash, conn):
                                              "reports_paychecks": {},   # 0.5 B2: one answer per paycheck source
                                              "reports_forecast_accounts": None,   # None: the checking default
                                              "reports_paycheck_overrides": {},
+                                             "reports_paycheck_versions": {"floor": 0, "sources": {}},
                                              "reports_planned_inflows": [],
                                              "mcp": {"allow_writes": False, "last_used": None, "pending": 0},  # TASK-17
                                              "prefs": prefs.public(conn)}   # TASK-18: the Settings page's values
