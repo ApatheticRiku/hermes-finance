@@ -839,13 +839,16 @@ def detected_paychecks(conn: sqlite3.Connection, today: date,
             continue
         observed = history
         cadence = _paycheck_cadence(history)
-        if mode is True or (mode is None and (cadence not in PAYCHECK_CADENCES
-                                             or not insights._stable([a for _, a in history]))):
-            # Bills already use a stable majority to keep one-off payments from masking a recurring stream.
+        if mode is not False:
+            needs_core = (mode is True or cadence not in PAYCHECK_CADENCES
+                          or not insights._stable([a for _, a in history]))
+            # A one-off deposit can shift the median payday even if the full series looks stable.
             core = insights._detect(history, min_core=3)
-            if core is None or not insights._regular(core[2], core[0]):
+            if (core and core[0] in PAYCHECK_CADENCES and (needs_core or len(core[2]) < len(history))
+                    and insights._regular(core[2], core[0])):
+                cadence, _, history = core
+            elif needs_core:
                 continue
-            cadence, _, history = core
         if cadence not in PAYCHECK_CADENCES:
             continue
         days, amounts = zip(*history)

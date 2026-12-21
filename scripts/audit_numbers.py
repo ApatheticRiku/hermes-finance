@@ -584,7 +584,23 @@ SETTINGS_DOM = DOM_COMMON + r"""
 })()"""
 
 
-def read_dom(base: str, assets: list[int] = ()) -> dict:
+FORECAST_DOM = """(() => {
+  document.querySelector('.rp-inflow-manager > summary')?.click();
+  const heading = [...document.querySelectorAll('.rp-body h3 .ttl')].find(t => t.textContent === 'Expected inflows');
+  const card = heading?.closest('.card');
+  return {
+    total: card?.querySelector('.rp-tot b')?.innerText ?? null,
+    projected: [...(card?.querySelectorAll('.rp-event-planned') || [])].map(row =>
+      [row.querySelector('b').innerText, row.querySelector('.amt').innerText]),
+    received: Object.fromEntries([...document.querySelectorAll('.rp-inflow-manager[open] [id^="rp-plan-unmatch-"]')].map(button => {
+      const figures = button.closest('.rp-plan-row').querySelectorAll('.rp-inflow-comparison .rp-inflow-figure');
+      return [button.id.slice('rp-plan-unmatch-'.length), figures[1]?.innerText ?? null];
+    })),
+  };
+})()"""
+
+
+def read_dom(base: str, assets: list[int] | tuple[int, ...] = (), *, forecast: bool = False) -> dict:
     out = {}
     with Chrome() as b:
         b.size(1440, 900)
@@ -628,6 +644,11 @@ def read_dom(base: str, assets: list[int] = ()) -> dict:
         out["overview-custom"] = b.js(DOM_COMMON + "\n" + DOM["overview"])
         out["overview-custom"]["problems"] = b.problems()
         b.js("localStorage.removeItem('hf.networth.mode')")
+        if forecast:
+            b.goto(f"{base}/?audit={time.time():.3f}#/reports?view=forecast")
+            b.settle()
+            out["forecast"] = b.js(FORECAST_DOM)
+            out["forecast"]["problems"] = b.problems()
     return out
 
 
@@ -697,6 +718,36 @@ def parse_axis(label: str) -> float | None:
     return -v if m.group(1) else v
 
 
+def check_forecast_inflows(A: Audit, data: dict, plans: list[dict], dom: dict) -> None:
+    A.sect("Forecast: planned inflows")
+    start, end = (data["horizon"][k] for k in ("start", "end"))
+    accounts = {a["account_id"] for a in data["accounts"]}
+    managed = {p["id"]: p for p in data["planned_inflows"]}
+    expected = sum(e["amount"] for e in data["events"] if e["kind"] == "paycheck")
+    projected_rows = []
+    for plan in plans:
+        label = plan["label"]
+        matched = bool(plan.get("matched_transaction_id"))
+        projects = (not matched and plan["account_id"] in accounts and plan["currency"] == data["currency"]
+                    and start <= plan["date"] <= end)
+        want = [plan["amount"]] if projects else []
+        expected += sum(want)
+        if projects:
+            projected_rows.append((label, plan["amount"]))
+        name = f"Forecast: {label} is {'projected' if projects else 'not projected'}"
+        A.eq(name, [e["amount"] for e in data["events"] if e["kind"] == "planned_inflow" and e["source"] == plan["id"]], want)
+        if matched:
+            actual = managed.get(plan["id"], {}).get("match") or {}
+            A.eq(f"Forecast: {label} linked transaction", actual.get("transaction_id"), plan["matched_transaction_id"])
+            A.eq(f"Forecast: {label} posted deposit", money(dom["received"].get(plan["id"])), actual.get("amount"))
+    rendered = [(label, money(amount)) for label, amount in dom["projected"]]
+    A.eq("Forecast: planned rows on screen", sorted(rendered, key=lambda row: (row[0], row[1] or 0)), sorted(projected_rows))
+    A.eq("Forecast: expected inflows total in API", data["expected"]["in"], expected)
+    A.eq("Forecast: expected inflows total on screen", money(dom["total"]), expected)
+    A.eq("Forecast: available = opening + projected inflows - expected out", data["available"],
+         data["opening"]["balance"] + expected - data["expected"]["out"])
+
+
 # --- the audit ------------------------------------------------------------------------------------------------------
 
 def audit(base: str, db: Path | None = None, log=None) -> Audit:
@@ -711,9 +762,10 @@ def audit(base: str, db: Path | None = None, log=None) -> Audit:
     rec = S.get("/api/recurring")
     inv = S.get("/api/investments")
     settings = S.get("/api/settings")
+    plans = settings.get("reports_planned_inflows", [])
     assets = [m["id"] for m in acc["manual"] if not m["archived_at"] and m["kind"] in ("vehicle", "property")]
     details = {i: S.get(f"/api/manual/{i}/detail") for i in assets}
-    dom = read_dom(base, assets)
+    dom = read_dom(base, assets, forecast=bool(plans))
     for page, d in dom.items():
         if page != "panel":
             A.sect(f"page {page}: loads cleanly")
@@ -1183,6 +1235,8 @@ def audit(base: str, db: Path | None = None, log=None) -> Audit:
     if dom["overview"]["flow"]:
         A.eq("Overview 'saved' / 'more out than in' = income - spending", money(dom["overview"]["flow"]), abs(cm["income"] - cm["spending"]), tol=0.5)
 
+    if plans:
+        check_forecast_inflows(A, S.get("/api/reports/forecast"), plans, dom["forecast"])
     check_batch_c(A, S, ov, acc, bp, rec, inv, dom, db)
     check_bills_task21(A, S, ov, bp, rec, dom, db, cli)  # TASK-19
     # --- TASK-18: the Settings page ---

@@ -16,7 +16,8 @@ checks run against. No real data, no Plaid.
            record of (no estimate, the drawn house); and (TASK-15) a saved Custom net worth selection with groups counted
            in part (Cash, Credit cards, Vehicles), left out (Investments, Property) and whole (Loans); and (issue #41) a
            second Nova login stored as `pending_verification` — its row, its Check again / Cancel pair and its Overview
-           alert are drawn by the layout and controls gates at every planned width in both themes
+           alert are drawn by the layout and controls gates at every planned width in both themes; the gate's full build
+           also includes two otherwise identical planned refunds, one already matched to a posted deposit
   nocaps   build only, caps removed: the suggestions hero, "Track a loan", no investment history; a car with no
            estimate yet whose Carfax check hit the bot wall (paused for 7 days: the explained fallback)
   empty    one bank, one checking account: "Nothing owed", no investments, ghost rows
@@ -51,7 +52,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import demo_data  # noqa: E402
 from pngtools import logo_png, make_png  # noqa: E402
 
-from hermes_finance import auth, config, db, insights, manual, photos, prefs, usage, valuation  # noqa: E402
+from hermes_finance import api, auth, config, db, insights, manual, photos, prefs, usage, valuation  # noqa: E402
 
 KINDS = ("full", "nocaps", "empty", "history-empty", "onepoint", "features")
 
@@ -194,6 +195,19 @@ def _txn(conn, tid: str, account_id: str, item_id: str, day: str, name: str, mer
                  "pending, pfc_primary, pfc_detailed, logo_url, raw_json, first_seen_at, updated_at) "
                  "VALUES (?,?,?,?,?,?,?,0,?,?,?,'{}',?,?)", (tid, account_id, item_id, day, name, merchant, amount, *pfc,
                                                               demo_data.LOGOS + logo if logo else None, day, day))
+
+
+def add_forecast_inflows(conn, today: date) -> None:
+    """Keep both sides of the match transition in one synthetic DB; neither audit has to save anything."""
+    deposit = "gate_refund_deposit"
+    with conn:
+        _txn(conn, deposit, "acc_nova_chk", "demo_nova", today.isoformat(), "Workshop deposit", None, -120.25,
+             ("INCOME", "INCOME_OTHER_INCOME"))
+    plan = {"date": (today + timedelta(days=5)).isoformat(), "amount": 127.43, "account_id": "acc_nova_chk"}
+    api.save_settings(conn, {"reports_planned_inflows": [
+        {**plan, "label": "Planned refund"},
+        {**plan, "label": "Matched refund", "matched_transaction_id": deposit},
+    ]}, today=today)
 
 
 def add_pending_connection(conn) -> None:
@@ -533,6 +547,7 @@ AUTH_KINDS = ("signin", "signin-setup")
 
 
 def build(kind: str, path: Path, today: date | None = None, pending: bool = True) -> Path:
+    today = today or date.today()
     if kind == "full":   # the gate's pending connection (issue #41) is left out by callers that need a synced scene
         build_full(path, today, pending=pending)
     else:
@@ -543,7 +558,7 @@ def build(kind: str, path: Path, today: date | None = None, pending: bool = True
         from hermes_finance import classify, rulebook
         conn = db.connect(path)
         try:
-            day = (today or date.today()).isoformat()
+            day = today.isoformat()
             for i in range(rulebook.MIN_TIMES):
                 tid = f'gate_rule_suggestion_{i}'
                 with conn:
@@ -551,6 +566,8 @@ def build(kind: str, path: Path, today: date | None = None, pending: bool = True
                          1.25, demo_data.PFC['shopping'])
                 classify.set_category(conn, tid, 'Other Shopping')
             assert rulebook.suggestions(conn), 'rules-suggestions must be reachable on this fixture'
+            if kind == "full":
+                add_forecast_inflows(conn, today)
         finally:
             conn.close()
     return path

@@ -549,6 +549,64 @@ def test_forecast_planned_inflow_can_be_added_edited_and_deleted(tmp_path):
         server.close()
 
 
+@pytest.mark.parametrize("action", ["edit", "delete", "match", "unmatch", "edit-other"])
+def test_forecast_open_inflow_editor_preserves_other_tabs_changes(tmp_path, action):
+    path = tmp_path / "concurrent-inflows.sqlite"
+    deposit_id = "example-refund"
+    plan = {"label": "Workshop refund", "date": "2026-11-20", "amount": 100, "account_id": "acc_nova_chk"}
+    with db.connect(path) as conn:
+        demo_data.build(conn, today=TODAY)
+        conn.execute("""INSERT INTO transactions (transaction_id, account_id, item_id, date, name, amount,
+                          iso_currency, pfc_primary, pfc_detailed, first_seen_at, updated_at)
+                        VALUES (?, 'acc_nova_chk', 'demo_nova', '2026-11-14', 'Example refund',
+                                -95, 'USD', 'INCOME', 'INCOME_OTHER_INCOME', '2026-11-14', '2026-11-14')""", (deposit_id,))
+        first, other = api.save_settings(conn, {"reports_planned_inflows": [
+            plan | ({"matched_transaction_id": deposit_id} if action == "unmatch" else {}),
+            plan | {"label": "Other refund"},
+        ]}, today=TODAY)["reports_planned_inflows"]
+    conn.close()
+    server = Server(path, today=TODAY)
+    try:
+        with Chrome() as stale, Chrome() as current:
+            for b in (stale, current):
+                b.pin_clock(TODAY)
+                b.size(1440, 900)
+                b.goto(f"{server.url}/#/reports?view=forecast")
+                tap(b, ".rp-inflow-manager > summary")
+
+            if action == "match":
+                tap(stale, f"#rp-plan-match-{first['id']}")
+                assert stale.until("document.querySelector('#rp-inflow-deposit option[value=example-refund]') !== null")
+                stale.js("""(() => {
+                  const deposit = document.querySelector('#rp-inflow-deposit');
+                  deposit.value = 'example-refund';
+                  deposit.dispatchEvent(new Event('change', {bubbles: true}));
+                })()""")
+            elif action == "unmatch":
+                tap(stale, f"#rp-plan-unmatch-{first['id']}")
+            else:
+                tap(stale, f"#rp-plan-edit-{first['id']}")
+                stale.js("document.querySelector('#rp-inflow-label').value = 'Revised refund'")
+
+            updated = other if action == "edit-other" else first
+            tap(current, f"#rp-plan-edit-{updated['id']}")
+            current.js("document.querySelector('#rp-inflow-amount').value = '200'")
+            tap(current, ".rp-plan-form button[type=submit]")
+            assert current.until("!document.querySelector('.rp-plan-form')")
+            saved = server.api("/api/settings")["reports_planned_inflows"]
+            assert next(row for row in saved if row["id"] == updated["id"])["amount"] == 200
+
+            tap(stale, ".rp-plan-delete" if action == "delete" else ".rp-inflow-form button[type=submit]")
+            if action == "edit-other":
+                assert stale.until("!document.querySelector('.rp-plan-form')")
+                assert server.api("/api/settings")["reports_planned_inflows"] == [saved[0] | {"label": "Revised refund"}, saved[1]]
+            else:
+                assert stale.until("document.querySelector('#rp-inflow-error')?.textContent.includes('This inflow changed')")
+                assert server.api("/api/settings")["reports_planned_inflows"] == saved
+    finally:
+        server.close()
+
+
 @pytest.mark.parametrize("width", [1440, 360])
 @pytest.mark.parametrize("theme", ["dark", "light"])
 def test_forecast_manual_deposit_match_comparison_and_undo(tmp_path, width, theme):

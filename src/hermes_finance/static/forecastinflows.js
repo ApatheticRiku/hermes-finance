@@ -209,20 +209,29 @@
           const row = {label: label.value.trim(), date: date.value, amount: amount.valueAsNumber, account_id: account.value};
           return (prev = []) => {
             if (!item) return [...prev, row];
-            if (!prev.some((x) => x.id === item.id)) throw new Error('This inflow was removed. Reload Forecast to see the latest list.');
+            requireCurrentPlan(prev, item);
             return prev.map((x) => x.id === item.id ? {...x, ...row} : x);
           };
         },
         removeClass: 'rp-plan-delete', removeLabel: 'Delete inflow', removed: 'Planned inflow deleted',
-        remove: item ? (prev = []) => prev.filter((x) => x.id !== item.id) : null});
+        remove: item ? (prev = []) => {
+          requireCurrentPlan(prev, item);
+          return prev.filter((x) => x.id !== item.id);
+        } : null});
+    }
+
+    function requireCurrentPlan(plans, item) {
+      const current = plans.find((x) => x.id === item.id);
+      // The rendered row also has live deposit details, which aren't part of the saved plan.
+      const fields = ['label', 'date', 'amount', 'account_id', 'currency', 'matched_transaction_id'];
+      if (!current || fields.some((field) => current[field] !== item[field])) {
+        throw new Error('This inflow changed. Reload Forecast before trying again.');
+      }
     }
 
     function changeLink(item, transactionId) {
       return (prev = []) => {
-        const current = prev.find((x) => x.id === item.id);
-        if (!current || (current.matched_transaction_id || null) !== (item.matched_transaction_id || null)) {
-          throw new Error('This inflow changed. Reload Forecast before trying again.');
-        }
+        requireCurrentPlan(prev, item);
         return prev.map((x) => x.id === item.id ? {...x, matched_transaction_id: transactionId} : x);
       };
     }

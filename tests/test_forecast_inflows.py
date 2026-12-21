@@ -35,6 +35,26 @@ def test_recurring_payroll_survives_bonus_without_forecasting_it(books):
     assert books.execute("SELECT category FROM v_transactions WHERE transaction_id='bonus'").fetchone()[0] == "Income"
 
 
+@pytest.mark.parametrize(("checks", "posted", "forecast_day", "dates", "review", "unfiltered"), [
+    (3, "2026-10-08", date(2026, 10, 16), ["2026-10-29", "2026-11-12"], None,
+     ["2026-10-22", "2026-10-29", "2026-11-05", "2026-11-12"]),
+    (4, "2026-11-11", TODAY, ["2026-11-26", "2026-12-10"], "2026-11-12", ["2026-11-25", "2026-12-09"]),
+])
+def test_automatic_payroll_prefers_regular_checks_over_a_moderate_outlier(books, checks, posted, forecast_day,
+                                                                       dates, review, unfiltered):
+    key = _payroll(books, [1300] * checks)
+    _txn(books, "moderate_extra", posted, -1820, "Example Payroll", "wages")
+    payload = reports.forecast(books, forecast_day, paychecks={key: "add"})
+    source = next(s for s in payload["paychecks"]["detected"] if s["key"] == key)
+    assert _events(payload, "paycheck") == [(day, 1300) for day in dates]
+    assert source.get("payday_needs_review") == review
+
+    api.save_settings(books, {"reports_paycheck_overrides": {key: False}})
+    payload = reports.forecast(books, forecast_day)
+    assert _events(payload, "paycheck") == [(day, 1300) for day in unfiltered]
+    assert "payday_needs_review" not in next(s for s in payload["paychecks"]["detected"] if s["key"] == key)
+
+
 @pytest.mark.parametrize(("posted", "forecast_day", "events"), [
     # A standalone bonus on payday is not proof that pay landed. Call out the ambiguity.
     ("2026-11-12", TODAY, [("2026-11-26", 1300), ("2026-12-10", 1300)]),

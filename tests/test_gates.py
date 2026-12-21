@@ -67,6 +67,11 @@ def test_gate_1_numbers(numbers, kind):
         aprs = [(c, g) for c, g in got.items() if "stored APR" in c]
         assert len(aprs) >= 4 and all(g == 3.81 for _, g in aprs), aprs  # Debt group, table, payoff note, panel
         assert any(c.startswith("debt: '81% paid off'") and g == 81.0 for c, g in got.items())
+        assert got["Forecast: Planned refund is projected"] == [127.43]
+        assert got["Forecast: Matched refund is not projected"] == []
+        assert got["Forecast: Matched refund posted deposit"] == 120.25
+        assert got["Forecast: planned rows on screen"] == [("Planned refund", 127.43)]
+        assert got["Forecast: expected inflows total on screen"] == 127.43
 
 
 @pytest.mark.parametrize("kind", (*gate_dbs.KINDS, *gate_dbs.AUTH_KINDS))
@@ -80,6 +85,11 @@ def test_gate_2_layout(gates, kind):
     assert all(examined[c] > 0 for c in ("overflow", "escape", "cliptext")), examined   # they really looked
     assert {"1440", "1280", "1024", "768", "390"} <= set(rep["widths"])
     assert any(k.endswith("@light") for states in rep["widths"].values() for k in states)
+    if kind in gate_dbs.KINDS:
+        for width, state in (("1440", "reports-inflows"), ("1024", "reports-inflows"), ("390", "reports-inflows"),
+                             ("1440", "reports-inflows@light"), ("390", "reports-inflows@light")):
+            entry = rep["widths"][width][state]
+            assert entry.get("scope") == "inflows" and entry["seen"]["escape"] > 0, entry
     fails = [f"{w} {state} {check}: {v['rule']} {v['what']}" for w, states in rep["widths"].items()
              for state, e in states.items() for check, c in e.get("checks", {}).items() for v in c["violations"]]
     assert rep["fail"] == 0, "\n".join(fails[:40])
