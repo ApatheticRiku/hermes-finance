@@ -3,7 +3,7 @@
 
 # Agent tools reference
 
-The 23 `finance_*` tools. One definition each, in `src/hermes_finance/tooldefs.py`, shared by the Hermes plugin (`hermes_plugin/`) and the MCP server (`finance mcp`, and `/mcp` on `finance serve`). A read tool answers exactly what its `finance <command> --json` prints.
+The 25 `finance_*` tools. One definition each, in `src/hermes_finance/tooldefs.py`, shared by the Hermes plugin (`hermes_plugin/`) and the MCP server (`finance mcp`, and `/mcp` on `finance serve`). A read tool answers exactly what its `finance <command> --json` prints.
 
 - **read**: opens the database read-only and never calls Plaid. Listed everywhere.
 - **action** (`finance_sync`): syncs with Plaid now. It changes nothing you entered, so it runs without an approval, except `refresh=true` on a paid Plaid plan (Plaid bills each refresh), which needs one.
@@ -30,6 +30,7 @@ The MCP server's instructions to every client:
 | [`finance_goals`](#finance-goals) | read | `finance goals --json` |
 | [`finance_rules`](#finance-rules) | read | `finance rules --json` |
 | [`finance_categories`](#finance-categories) | read | `finance categories --json` |
+| [`finance_account_visibility`](#finance-account-visibility) | read | `finance accounts --json` |
 | [`finance_sync`](#finance-sync) | action | - |
 | [`finance_set_category`](#finance-set-category) | write (needs approval) | - |
 | [`finance_add_rule`](#finance-add-rule) | write (needs approval) | - |
@@ -37,6 +38,7 @@ The MCP server's instructions to every client:
 | [`finance_create_category`](#finance-create-category) | write (needs approval) | - |
 | [`finance_update_category`](#finance-update-category) | write (needs approval) | - |
 | [`finance_delete_category`](#finance-delete-category) | write (needs approval) | - |
+| [`finance_set_account_visibility`](#finance-set-account-visibility) | write (needs approval) | - |
 | [`finance_track_bill`](#finance-track-bill) | write (needs approval) | - |
 
 ## `finance_spend` {#finance-spend}
@@ -454,6 +456,14 @@ Kind: read. Same answer as `finance categories --json`.
 
 No arguments.
 
+## `finance_account_visibility` {#finance-account-visibility}
+
+Which accounts the totals count, by name, and how many the user hid or are duplicate copies. Hidden accounts are never named: they're in no answer, even when asked for by name.
+
+Kind: read. Same answer as `finance accounts --json`.
+
+No arguments.
+
 ## `finance_sync` {#finance-sync}
 
 Sync connected Plaid, SimpleFIN and Enable Banking accounts (transactions and balances) and report changes with data_age. refresh=true first asks the banks for fresh data, if Settings allows it; on a paid Plaid plan that needs the user's approval.
@@ -736,6 +746,46 @@ Kind: write (needs approval).
   "required": [
     "name",
     "move_to"
+  ],
+  "additionalProperties": false
+}
+```
+
+</details>
+
+## `finance_set_account_visibility` {#finance-set-account-visibility}
+
+Hide one account from every total, report and agent answer (hide), or count a hidden one again (count). It keeps syncing and nothing is deleted. Needs the user's approval.
+
+Kind: write (needs approval).
+
+| Argument | Type | Required | Limits | Description |
+|---|---|---|---|---|
+| `action` | string | yes | one of `hide`, `count` | hide or count |
+| `account` | string | yes |  | account: last digits, name, or part of the name; one account only |
+
+<details><summary>JSON schema</summary>
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "action": {
+      "type": "string",
+      "description": "hide or count",
+      "enum": [
+        "hide",
+        "count"
+      ]
+    },
+    "account": {
+      "type": "string",
+      "description": "account: last digits, name, or part of the name; one account only"
+    }
+  },
+  "required": [
+    "action",
+    "account"
   ],
   "additionalProperties": false
 }

@@ -24,7 +24,7 @@ import pytest
 
 import gate_dbs
 from cdp import Chrome, Server, find_chrome
-from hermes_finance import chat, db, prefs, tooldefs
+from hermes_finance import chat, db, prefs, tooldefs, visibility
 from test_chat_task23 import FakeLLM, answer, call_msg
 
 pytestmark = pytest.mark.skipif(find_chrome() is None, reason="Chrome is not installed")
@@ -215,6 +215,43 @@ def test_desktop_ask_answer_card_approve_and_close(chrome, tmp_path, llm):
         key(b, "Escape")
         assert b.js("document.getElementById('chat').hidden") is True
         assert b.js("document.activeElement && document.activeElement.id") == "askb"
+        assert b.problems() == []
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("width", [1440, 390])
+def test_hiding_an_account_starts_the_chat_fresh_and_says_so(chrome, tmp_path, llm, width):
+    srv = serve(tmp_path, "features", llm)
+    try:
+        b = chrome
+        llm.script = [{"message": answer(t)} for t in ("Checking has $9,123.25.", "I can't see that one.", "Two are left.")]
+        go(b, srv, width=width)
+        open_panel(b)
+        line = "Your hidden accounts changed, so Ask starts fresh from here."
+        said = lambda i: [m["content"] for m in llm.requests[i]["messages"] if m["role"] in ("user", "assistant")]  # noqa: E731
+        replied = lambda n: b.js("new Promise((ok, no) => { const t0 = Date.now(); const f = () => document.querySelectorAll('#chat .msg.bot:not(.busy)')"  # noqa: E731
+                                 f".length === {n} && !document.querySelector('#chat .msg.busy') ? ok(true) : Date.now() - t0 > 8000 ? no(new Error('no reply {n}'))"
+                                 " : setTimeout(f, 50); f(); })")
+        type_ask(b, "What is in checking?")
+        replied(1)
+        assert line not in text(b, "#chat")
+        conn = db.connect(srv.path)
+        account = conn.execute("SELECT account_id FROM accounts WHERE type = 'depository' ORDER BY account_id LIMIT 1").fetchone()[0]
+        assert visibility.change(conn, hide=[account])
+        conn.close()
+        type_ask(b, "And now?")
+        replied(2)
+        assert said(1) == ["And now?"] and text(b, "#chat").count(line) == 1
+        b.js("(() => { location.reload(); return 1; })()")            # the marks are kept with the chat in this tab
+        b.js(until("#askb"))
+        open_panel(b)
+        type_ask(b, "How many are left?")
+        replied(3)
+        assert said(2) == ["And now?", "I can't see that one.", "How many are left?"] and text(b, "#chat").count(line) == 1
+        assert "$9,123.25" in text(b, "#chat")                         # the owner's own screen keeps what was said
+        size = b.js("(() => { const c = getComputedStyle(document.querySelector('#chat .hint')); return parseFloat(c.fontSize); })()")
+        assert size >= 13 and b.js("document.documentElement.scrollWidth") <= width
         assert b.problems() == []
     finally:
         srv.close()

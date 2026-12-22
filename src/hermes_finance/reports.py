@@ -422,7 +422,7 @@ def forecast_accounts(conn: sqlite3.Connection) -> dict[str, Any]:
                    a.updated_at, UPPER(COALESCE(NULLIF(TRIM(a.iso_currency), ''), ?)) AS currency,
                    i.institution_name
             FROM accounts a JOIN items i ON i.item_id = a.item_id
-            WHERE i.removed_at IS NULL AND {account_policy_sql("a")}
+            WHERE i.removed_at IS NULL AND {account_policy_sql("a", section="spending")}
             ORDER BY a.name, a.account_id""", (display,)).fetchall()
     accounts, unavailable, excluded = [], [], []
     other: dict[str, list[dict[str, Any]]] = defaultdict(list)

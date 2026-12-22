@@ -25,9 +25,9 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Any, Iterable, Iterator, Sequence
 
-from . import alpaca, groupbudget, rollover
+from . import alpaca, groupbudget, rollover, visibility
 from .money import SYMBOLS, code as currency_code, money
-from .db import ais_balance_state, ACCOUNT_POLICY_KEY, account_policy_sql, account_policy_value, display_currency, now
+from .db import ais_balance_state, ACCOUNT_POLICY_KEY, POLICY_SECTIONS, account_policy_sql, account_policy_value, display_currency, now
 
 log = logging.getLogger(__name__)
 
@@ -920,20 +920,40 @@ def usual_of(t: dict[str, Any]) -> dict[str, Any] | None:
     return {"low": t["usual_low"], "high": t["usual_high"], "source": "you"} if t.get("usual_low") else None
 
 
+def start_counts(conn: sqlite3.Connection, t: dict[str, Any], keys: Iterable[str], section: str = "everywhere") -> bool:
+    """Whether the charge a tracked bill started from is on an account `section` counts (#47). tracked_bills keeps that
+    charge's date and amount but not its account. A pending charge posts under a new id, so it is looked up by both. If
+    neither is there, it counts unless a left-out account has charges from the same merchant."""
+    out = excluded_accounts(conn, section)
+    if not out:
+        return True
+    for column in ("transaction_id", "pending_transaction_id"):
+        row = conn.execute(f"SELECT account_id FROM transactions WHERE {column} = ?", (t["anchor_transaction_id"],)).fetchone()
+        if row:
+            return row[0] not in out
+    return not any(merchant_key(r[0], r[1]) in keys for r in conn.execute(
+        "SELECT DISTINCT merchant_name, name FROM transactions WHERE account_id IN (SELECT value FROM json_each(?))",
+        (json.dumps(out),)))
+
+
 def _tracked_item(conn: sqlite3.Connection, t: dict[str, Any], txns: list[Any], keys: list[str],
-                  today: date) -> dict[str, Any]:
+                  today: date) -> dict[str, Any] | None:
     """A bill tracked by hand: every charge from its merchant (any account) in its cadence's window, and the charge it
     started from. Next = the last charge + the median interval (when it fits the cadence) or the cadence's nominal days.
     Amount: the last charge; changing each time, the median of the last 3, or while there are fewer than 3 charges and
-    the owner typed what it usually is, the middle of that (a single charge is never the estimate then)."""
+    the owner typed what it usually is, the middle of that (a single charge is never the estimate then). None when every
+    account it was paid from is hidden: the saved charge it started from doesn't count then either."""
     cadence = t["cadence"]
-    if not txns:  # nothing from it in the last 25 months: its anchor's row, if Plaid still has it
+    anchored = conn is None or start_counts(conn, t, keys)
+    if not txns and anchored:  # nothing from it in the last 25 months: its anchor's row, if Plaid still has it
         txns = [r for r in conn.execute(
             _REC_SELECT.format(where=f"v.transaction_id = ? AND {currency_sql(conn)}"), (t["anchor_transaction_id"],))]
     since = _shift_months(today, -LOOKBACK_MONTHS[cadence]).isoformat()
     per_day = dict((d.isoformat(), a) for d, a in _per_day(r for r in txns if r["date"] >= since))
-    if t["anchor_date"] not in per_day and (t["anchor_date"] >= since or not per_day):
+    if anchored and t["anchor_date"] not in per_day and (t["anchor_date"] >= since or not per_day):
         per_day[t["anchor_date"]] = t["anchor_amount"]  # the charge it starts from (older, or gone from Plaid)
+    if not per_day:
+        return None
     charges = [(date.fromisoformat(d), a) for d, a in sorted(per_day.items())]
     intervals = [(b[0] - a[0]).days for a, b in zip(charges, charges[1:])]
     lo, hi = CADENCE_RANGE[cadence]
@@ -1008,7 +1028,8 @@ def recurring(conn: sqlite3.Connection, today: date | None = None,
         txns.sort(key=lambda t: t["date"])
         mine = [k for k in keys if k in active]
         if mine:
-            items.append(_tracked_item(conn, active[mine[-1]], txns, keys, today))
+            if item := _tracked_item(conn, active[mine[-1]], txns, keys, today):
+                items.append(item)
             done.update(mine)
             continue
         if stopped.intersection(keys):
@@ -1036,8 +1057,8 @@ def recurring(conn: sqlite3.Connection, today: date | None = None,
             usual=(_season(_per_day(txns), today) or _season(core, today)) if variable else None,
             currency=_display(conn)))
     for key, t in active.items():  # tracked, with no charge in the last 25 months (its anchor may still be there)
-        if key not in done:
-            items.append(_tracked_item(conn, t, [], [key], today))
+        if key not in done and (item := _tracked_item(conn, t, [], [key], today)):
+            items.append(item)
     items.sort(key=lambda r: (r["next_expected"], r["merchant"].casefold()))
     totals = {"bill": 0.0, "subscription": 0.0}
     for r in items:
@@ -1115,7 +1136,7 @@ def first_transaction_dates(conn: sqlite3.Connection) -> dict[str, str]:
     rows = conn.execute(
         f"""SELECT COALESCE(i.institution_name, i.institution_id, i.item_id) AS bank, MIN(t.date)
            FROM transactions t JOIN items i ON i.item_id = t.item_id
-           WHERE t.removed = 0 AND i.removed_at IS NULL AND {account_policy_sql("t")}
+           WHERE t.removed = 0 AND i.removed_at IS NULL AND {account_policy_sql("t", section="spending")}
            GROUP BY i.item_id ORDER BY bank""")
     out: dict[str, str] = {}
     for bank, first in rows:
@@ -1176,38 +1197,25 @@ NETWORTH_EXCLUDED = "networth_excluded"
 MAX_NETWORTH_EXCLUDED = 1000
 # The account inclusion policy: one denylist, shared with db.account_policy_sql. It is separate from
 # networth_excluded: this one leaves an account out of every read, not just Custom net worth.
-MAX_EXCLUDED_ACCOUNTS = 1000
+MAX_EXCLUDED_ACCOUNTS = visibility.MAX_ACCOUNTS
 
 
-def excluded_accounts(conn: sqlite3.Connection) -> list[str]:
-    """The saved account policy: the ids left out of every read, once each. The shape is validated by
-    db.account_policy_value, the same one the SQL predicate uses: an absent, malformed or non-list value reads as empty
-    (every account counts), and a mixed array applies its string ids only."""
-    row = conn.execute("SELECT value FROM settings WHERE key = ?", (ACCOUNT_POLICY_KEY,)).fetchone()
-    return account_policy_value(row["value"] if row else None)[0]
+def excluded_accounts(conn: sqlite3.Connection, section: str = "everywhere") -> list[str]:
+    """The ids a section leaves out, once each: db.account_policy_sql's answer in Python, from the same POLICY_SECTIONS.
+    The shape is validated by db.account_policy_value, the same one the SQL predicate uses: an absent, malformed or
+    non-list value reads as empty (every account counts), and a mixed array applies its string ids only."""
+    out: list[str] = []
+    for key in POLICY_SECTIONS[section]:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        out += [x for x in account_policy_value(row["value"] if row else None)[0] if x not in out]
+    return out
 
 
 def save_excluded_accounts(conn: sqlite3.Connection, ids: Iterable[str]) -> list[str]:
-    """Save the account policy: the ids left out, once each, in the order given. Unlike networth_excluded, an id that
-    is not a current account is kept: a bank can be temporarily removed without silently clearing its policy."""
-    kept: list[str] = []
-    for x in ids:
-        if isinstance(x, str) and x and x not in kept:
-            kept.append(x)
-    previous = set(excluded_accounts(conn))
-    with conn:
-        conn.execute("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE "
-                     "SET value = excluded.value, updated_at = excluded.updated_at",
-                     (ACCOUNT_POLICY_KEY, json.dumps(kept), now()))
-    if set(kept) != previous:   # a loan's derived balance/history follows the policy without waiting for a match run
-        from . import manual   # manual imports this module; importing it here keeps the module graph acyclic
-        loans = [r[0] for r in conn.execute(
-            "SELECT id FROM manual_accounts WHERE kind IN ('loan', 'credit_card') AND archived_at IS NULL").fetchall()]
-        if loans:
-            with conn:
-                for loan_id in loans:
-                    manual.rebuild_loan(conn, loan_id)
-    return kept
+    """`finance account-policy` and the settings API: replace the owner's hidden accounts, once each, in the order given
+    (visibility.set_hidden: SimpleFIN's duplicates are a list of their own and stay out). Unlike networth_excluded, an id
+    that is not a current account is kept: a bank can be temporarily removed without silently clearing its policy."""
+    return visibility.set_hidden(conn, ids)
 
 
 def _policy_account_details(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
@@ -1264,7 +1272,7 @@ def networth_accounts(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     positive for debts too, signed negative."""
     out = []
     observations = ais_balance_state(conn)
-    policy = set(excluded_accounts(conn))
+    policy = set(excluded_accounts(conn, "networth"))
     display = _display(conn)
     for a in [*conn.execute(
             """SELECT a.account_id, a.name, a.mask, a.type, a.current_balance, a.iso_currency,
@@ -1371,7 +1379,7 @@ def _month_start(conn: sqlite3.Connection, today: date, policy_excluded: Iterabl
                        ORDER BY s.date DESC LIMIT 1) AS baseline
                FROM accounts a JOIN items i ON i.item_id = a.item_id
                WHERE i.removed_at IS NULL AND a.type IN ('depository', 'investment', 'credit', 'loan')
-                 AND {account_policy_sql("a")}
+                 AND {account_policy_sql("a", section="networth")}
                  AND {currency_is_sql(display, "a.iso_currency")}""",
             (first,)).fetchall():
         groups[GROUP_OF_TYPE[r["type"]]].append(r["baseline"])
@@ -1409,7 +1417,7 @@ def net_worth(conn: sqlite3.Connection, history: bool = True, excluded: Iterable
     card's balance: debts (and Custom's, while the card counts there) are that much lower, and so is today's history
     point's. The groups and the accounts keep the balances the banks report."""
     skip = set(networth_excluded(conn) if excluded is None else excluded)
-    policy = set(excluded_accounts(conn))
+    policy = set(excluded_accounts(conn, "networth"))
     display = _display(conn)
     groups = {t: 0.0 for t in ASSET_TYPES + DEBT_TYPES}
     counts: dict[str, int] = defaultdict(int)
@@ -1421,7 +1429,7 @@ def net_worth(conn: sqlite3.Connection, history: bool = True, excluded: Iterable
                       a.available_balance, a.credit_limit, a.iso_currency, i.item_id, i.institution_name,
                       i.institution_id, i.status, i.error_code
                FROM accounts a JOIN items i ON i.item_id = a.item_id
-               WHERE i.removed_at IS NULL AND {account_policy_sql("a")}
+               WHERE i.removed_at IS NULL AND {account_policy_sql("a", section="networth")}
                ORDER BY i.created_at, a.type, a.name"""),
               *[x for x in alpaca.networth_rows(conn) if x["account_id"] not in policy]]:  # TASK-19: the Alpaca live account (read-only API), counted while ACTIVE
         bal = a["current_balance"] or 0.0
@@ -1561,7 +1569,7 @@ def net_worth_history(conn: sqlite3.Connection, excluded: Iterable[str] = (),
     the selection at all), so it's in no point of that line. A direct call with policy_excluded=None reads the saved
     policy, so no caller can bypass it by accident; passing a set explicitly still wins."""
     skip = set(excluded)
-    policy = set(excluded_accounts(conn) if policy_excluded is None else policy_excluded)
+    policy = set(excluded_accounts(conn, "networth") if policy_excluded is None else policy_excluded)
     display = _display(conn)
     rows = conn.execute(
         f"""SELECT s.date, s.account_id, s.current, a.type FROM balance_snapshots s

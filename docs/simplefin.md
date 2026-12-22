@@ -95,6 +95,9 @@ shown:
 - **Use SimpleFIN** stops counting the Plaid copy and starts counting the SimpleFIN one.
 - **Not a duplicate** counts both.
 
+An account you hid yourself (**Settings → Accounts in totals**) stays hidden whatever you answer here, and unhiding one
+never counts a duplicate copy.
+
 The choice is under **Settings → Connections → SimpleFIN** and on `GET /api/simplefin/status`
 (`duplicates`); no money math changes, only which account the existing policy counts.
 

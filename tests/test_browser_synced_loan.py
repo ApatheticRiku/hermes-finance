@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import audit_numbers  # noqa: E402
 import gate_dbs
 from cdp import Chrome, Server, find_chrome
-from hermes_finance import db, insights, manual
+from hermes_finance import db, manual, visibility
 
 pytestmark = pytest.mark.skipif(find_chrome() is None, reason="Chrome is not installed")
 
@@ -194,9 +194,9 @@ def test_a_loan_its_bank_stopped_sharing_keeps_its_link_and_gives_no_equity(site
     assert browser.problems() == []
 
 
-def test_no_jump_to_accounts_for_a_loan_left_out_of_the_totals(site, browser):
+def test_no_jump_to_accounts_for_a_loan_left_out_as_a_duplicate(site, browser):
     conn = db.connect(site.db_path)
-    insights.save_excluded_accounts(conn, ["acc_nova_mtg"])
+    visibility.save_duplicates(conn, ["acc_nova_mtg"], [{"simplefin": "acc_nova_mtg", "plaid": "acc_nova_mtg2", "picked": "plaid"}])
     conn.close()
     open_asset(browser, site, "Condo")
     c = browser.js(CARD)
@@ -330,6 +330,48 @@ def test_saving_the_form_keeps_a_link_whose_bank_is_disconnected(site, browser):
                "i.dispatchEvent(new Event('input', {bubbles: true})); return 1; })()")
     save(browser)
     assert asset(site, "Condo two")["linked_account_id"] == "acc_nova_mtg"
+
+
+# --- a hidden loan (#47): a synced one and one added by hand ------------------------------------------------------------
+
+@pytest.mark.parametrize("width", [1440, 390])
+@pytest.mark.parametrize("name, title, field, edited, secrets", [
+    ("Condo", "Mortgage & equity", "linked_account_id", "f-name", ["Nova Home Mortgage", "268,410", "163,589", "1,742"]),
+    ("2019 Zenith Mesa", "Loan & equity", "linked_loan_id", "f-vehicle_model", ["Car Loan", "5,907", "465.10"])])
+def test_a_hidden_loan_keeps_its_link_and_shows_nothing_else(site, browser, width, name, title, field, edited, secrets):
+    open_asset(browser, site, name, width)
+    before, link = browser.js(CARD), asset(site, name)[field]
+    page = "document.getElementById('page').textContent"
+    assert before["big"] and all(x in browser.js(page) for x in secrets)          # what must go
+    key = link if field == "linked_account_id" else f"manual:{link}"
+
+    def change(**kw):
+        conn = db.connect(site.db_path)
+        visibility.change(conn, **kw)
+        conn.close()
+    change(hide=[key])
+    open_asset(browser, site, name, width)
+    c = browser.js(CARD)
+    assert (c["title"], c["why"], c["foot"]) == ([title], "Its loan is hidden from totals, so there is no equity to show.", "Accounts in totals")
+    assert (c["sub"], c["big"], c["bar"], c["legend"], c["rows"], c["wide"]) == (None, None, False, [], [], False)
+    assert [x for x in secrets if x in browser.js(page)] == [] and "No loan linked" not in browser.js(page)
+    p = open_picker(browser, site, name, width)
+    assert p["picked"] == "A hidden account" and p["top"] == ["None", "A hidden account"]
+    assert p["hint"].startswith("It is hidden from totals, so there is no equity to show. The link stays")
+    assert not any(x in browser.js("document.getElementById('sheet').textContent") for x in (*secrets, "2093" if field == "linked_account_id" else secrets[0]))
+    # another field is changed and the form saved: the link is still there
+    browser.js(f"(() => {{ const i = document.getElementById('{edited}'); i.value = i.value + ' 2'; "
+               "i.dispatchEvent(new Event('input', {bubbles: true})); return 1; })()")
+    save(browser)
+    name += " 2"                                                                  # the car's name follows its model
+    assert asset(site, name)[field] == link
+    click(browser, "#page .vd-foot .lnk", "Accounts in totals")
+    browser.until("location.hash === '#/settings' && Boolean(document.querySelector('.actgroup[data-state=hidden]'))")
+    browser.settled()
+    change(unhide=[key])
+    open_asset(browser, site, name, width)
+    assert browser.js(CARD) == before                                             # the same equity, to the cent
+    assert browser.problems() == []
 
 
 def test_with_no_loans_the_hint_leads_to_the_loan_form_and_asks_before_losing_edits(tmp_path, browser):

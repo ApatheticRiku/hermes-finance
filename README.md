@@ -203,7 +203,7 @@ change pick it up after `hermes finance crons apply`. The standalone app is unch
 
 ## The three AI modes
 
-All three use the same 16 `finance_*` tools (`src/hermes_finance/tooldefs.py`). A read tool returns exactly what the
+All three use the same 25 `finance_*` tools (`src/hermes_finance/tooldefs.py`). A read tool returns exactly what the
 matching `finance <command> --json` prints. Details: [AI modes](docs/ai-modes.md).
 
 **Hermes plugin.** Follow [Install as a Hermes plugin](#install-as-a-hermes-plugin). Hermes then gets native tools,

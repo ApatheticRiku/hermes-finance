@@ -381,6 +381,10 @@ ABSENT: dict[str, tuple[tuple[str, ...], str, str]] = {
     # so there is no row to disclose on) and `empty` has no rows at all — those are the two skips, unchanged in spirit.
     "budgets-suggestions": (("nocaps", "empty"), "nothing to click: #page .nb .nbrow .help-trigger",
                             "no uncapped row to disclose a suggestion on (nocaps: every category is capped)"),
+    "settings-account": (("empty",), "nothing to click: #page button.actrow", "no accounts"),
+    "settings-hidden": (("empty",), "never appeared: #page .actgroup[data-state=duplicate] .btn", "no accounts to hide"),
+    "left-out": (("empty",), "never appeared: #page .actout button", "no accounts to hide"),
+    "tx-filter-accounts": (("empty",), "never appeared: #page .txleft button", "no accounts to hide"),
     "debt-cards-open": (("empty",), "nothing to click: #page .dg .hd[aria-expanded]", "nothing owed"),
     "debt-sort-apr": (("empty",), "nothing to click: #page .sorttabs button[data-s=apr]", "nothing owed"),
     "loan-panel": (("nocaps", "empty"), "nothing to click: #page [data-loan]", "no tracked loan (nocaps: \"Track a loan\")"),

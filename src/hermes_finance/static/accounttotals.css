@@ -1,0 +1,32 @@
+/* Which accounts count in the totals (accounttotals.js): Settings' "Accounts in totals" card, the "accounts left out" line
+   and its sheet, and the line over a hidden account's payments. Rows, sheets and choices are the app's own classes. */
+
+.actcard { scroll-margin-top: 76px; }   /* under the sticky header when "Change in Settings" lands here */
+.actcard:focus { outline: none; }
+.actlead { margin: 0 0 4px; }
+.actgroup > .gh { margin: 18px 0 2px; }
+.actgroup > .gh svg.i { width: 16px; height: 16px; flex: none; }
+.actgroup > .gh + .li { border-top: 0; }
+.actrow { min-height: 56px; }
+.actrow > .cb.s { width: 26px; height: 26px; border-radius: 8px; }   /* as wide as a bank's tile: the names line up */
+.actrow .grow > .actsub { white-space: normal; }
+.actrow > svg.i { width: 16px; height: 16px; flex: none; color: var(--dim); }
+.actrow > .btn { flex: none; }
+.actoff .ia { filter: grayscale(1); }
+.actoff .nm { color: var(--mut); }
+
+.actout { margin-top: 12px; }
+.actout .lnk { min-height: 32px; gap: 7px; font-size: 15px; font-weight: 550; }
+.actout[hidden], .txleft.actgone { display: none; }
+.acthid .lnk { background: none; border: 0; padding: 0; font: inherit; cursor: pointer; }
+.actleft { margin-top: 6px; }
+
+.acthid { display: flex; align-items: flex-start; gap: 9px; margin: 0 0 12px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 10px;
+  font-size: 13.5px;
+  line-height: 1.45; color: var(--mut); background: var(--card2); }
+.acthid > svg.i { width: 16px; height: 16px; flex: none; margin-top: 2px; color: var(--dim); }
+
+/* the filter drawer's Account list (txfilter.js) */
+.tfaccts { max-height: 300px; overflow: auto; overscroll-behavior: contain; }
+.tfaccts .tft { white-space: normal; }   /* a long name takes a second line, its last digits stay */
+.tfaccts .tfr > svg.i { width: 15px; height: 15px; flex: none; color: var(--dim); }

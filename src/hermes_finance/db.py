@@ -622,7 +622,22 @@ def _migrate_task18(conn: sqlite3.Connection, before: int) -> None:
 # The account inclusion policy: one denylist setting, shared by every read that aggregates accounts or transactions.
 # A JSON list of ids in the same space insights.networth_excluded uses (a Plaid account_id, or "manual:<id>"). It is
 # deliberately separate from networth_excluded (Custom net worth's own selection) and chart_excluded_categories.
+# visibility.py owns the writes: this list is the owner's hidden accounts and SimpleFIN's duplicates together.
 ACCOUNT_POLICY_KEY = "excluded_accounts"
+
+# What a reader leaves out, by the section it feeds: the settings whose ids don't count there. Every reader of the policy
+# goes through this table, in SQL (account_policy_sql) and in Python (insights.excluded_accounts), so a section that gets
+# a list of its own (#47 part 2) adds its key here. "everywhere" is what v_transactions leaves out.
+POLICY_SECTIONS: dict[str, tuple[str, ...]] = {
+    "everywhere": (ACCOUNT_POLICY_KEY,),
+    "networth": (ACCOUNT_POLICY_KEY,),
+    "spending": (ACCOUNT_POLICY_KEY,),       # reports and the forecast follow spending
+    "budgets": (ACCOUNT_POLICY_KEY,),
+    "bills": (ACCOUNT_POLICY_KEY,),
+    "goals": (ACCOUNT_POLICY_KEY,),
+    "investments": (ACCOUNT_POLICY_KEY,),    # Investments & debt
+    "transactions": (ACCOUNT_POLICY_KEY,),   # the Transactions list, its tags and coverage
+}
 
 
 def account_policy_value(raw: str | None) -> tuple[list[str], str]:
@@ -651,19 +666,24 @@ def account_policy_value(raw: str | None) -> tuple[list[str], str]:
     return ids, "partial" if bad else "valid"
 
 
-def account_policy_sql(alias: str, column: str = "account_id") -> str:
-    """The one policy predicate: a row counts unless its account id is in ACCOUNT_POLICY_KEY.
+def account_policy_sql(alias: str, column: str = "account_id", section: str = "everywhere") -> str:
+    """The one policy predicate: a row counts unless its account id is in one of the section's lists (POLICY_SECTIONS;
+    an unknown section is a KeyError, never "leave nothing out").
 
     NULL-safe and corrupt-setting-safe: an empty or NULL id is never hidden (NULL NOT IN (...) is NULL), and only a
     JSON array's string ids apply (account_policy_value's shape). A malformed setting or a scalar/object reads as an
     empty list, as it does in Python. `alias` is an internal table alias, never user input; `column` lets a manual
     account id be composed into the same comparison."""
     ref = f"{alias}.{column}"
+    # one key reads `= 'x'`: v_transactions is stored in the database, so its "everywhere" text can't change without a
+    # schema version
+    keys = POLICY_SECTIONS[section]
+    match = f"= '{keys[0]}'" if len(keys) == 1 else f"IN ({', '.join(repr(k) for k in keys)})"
     return (f"({ref} IS NULL OR {ref} = '' OR NOT EXISTS ("
             "SELECT 1 FROM settings s, "
             "json_each(CASE WHEN json_valid(s.value) THEN "
             "CASE WHEN json_type(s.value) = 'array' THEN s.value ELSE '[]' END ELSE '[]' END) j "
-            f"WHERE s.key = '{ACCOUNT_POLICY_KEY}' AND typeof(j.value) = 'text' AND j.value <> '' "
+            f"WHERE s.key {match} AND typeof(j.value) = 'text' AND j.value <> '' "
             f"AND j.value = {ref}))")
 
 

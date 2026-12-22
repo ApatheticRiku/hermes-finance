@@ -45,6 +45,7 @@ below; never from memory, never estimated.
 | `finance_goals` | the user's goals (save up, pay off, monthly savings): progress, what's left, pace |
 | `finance_rules` | categorization rules (label, category, yours or AI, matches now) and suggested rules; deleting one is for the user in Settings |
 | `finance_categories` | every category with its group, icon, cap and spend this month; hidden ones are named separately and are never a new filing target |
+| `finance_account_visibility` | the accounts the totals count, and how many are hidden or duplicate copies. A hidden account is never named, and no tool answers about one: say it isn't in the data you can see |
 
 Periods: `month` (YYYY-MM), or `since` (`30d` = the last 30 days including today, or YYYY-MM-DD) with an optional
 `until`. No period means this month (`finance_transactions`: all history). `category`, `merchant` and `account`
@@ -61,6 +62,7 @@ narrow any of them. A bad argument comes back as an `error` with the reason: fix
 | `finance_create_category` | adds a user spending category (`name`, `group`, `icon`); Misc and the group's icon by default |
 | `finance_update_category` | renames a user category (`rename`), re-icons any (`icon`), hides / unhides a spending one (`hidden`), or moves a user one (`group`) |
 | `finance_delete_category` | moves everything filed under a user category to another visible spending category (`move_to`), then deletes it |
+| `finance_set_account_visibility` | hides one account from every total, report and answer (`action: hide`), or counts a hidden one again (`count`). Only when the user asks for it |
 
 Bills: `finance_bills` marks a bill whose amount changes (`variable`, with its `estimate`, `amount_label` and `usual`
 range), whether it was found or tracked by hand (`source`), the account it was last paid from (`last_account`) and a

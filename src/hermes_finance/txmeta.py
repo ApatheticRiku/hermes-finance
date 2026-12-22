@@ -19,7 +19,8 @@ import re
 import sqlite3
 from typing import Any
 
-from .db import now
+from . import visibility
+from .db import account_policy_sql, now
 from .money import money
 
 MAX_LINES = 20
@@ -28,8 +29,8 @@ MAX_TAG = 40
 MAX_TAGS = 20
 MAX_FILTER_NAME = 60
 MAX_FILTERS = 50
-FILTER_KEYS = ("q", "category", "group", "uncategorized", "bank", "kind", "tag", "source")
-LIST_KEYS = ("category", "group", "tag")   # polish P1: one name, or a list of them (any matches)
+FILTER_KEYS = ("q", "category", "group", "uncategorized", "bank", "kind", "tag", "source", "account")
+LIST_KEYS = ("category", "group", "tag", "account")   # polish P1: one name, or a list of them (any matches)
 MAX_PICKS = 60
 KIND_VALUES = ("all", "review", "spend", "income", "transfers")
 TAG_RE = re.compile(r"[^\s#,][^,#]{0,39}")
@@ -74,9 +75,13 @@ def is_split(conn: sqlite3.Connection, transaction_id: str) -> bool:
 def _transaction(conn: sqlite3.Connection, transaction_id: Any) -> sqlite3.Row:
     if not isinstance(transaction_id, str) or not transaction_id.strip():
         raise TxMetaError("transaction_id is required", field="transaction_id")
-    row = conn.execute("SELECT transaction_id, amount, iso_currency, pending, category, category_id, is_income, "
-                       "is_transfer, merchant_name, name FROM v_transactions WHERE transaction_id = ?",
-                       (transaction_id,)).fetchone()
+    # the dashboard only (an agent's writes check v_transactions themselves): a hidden account's payment, opened from the
+    # account filter, takes a category, a note, tags and a split like any other
+    own = conn.execute("SELECT account_id FROM transactions WHERE transaction_id = ?", (transaction_id,)).fetchone()
+    with visibility.picked(conn, [own[0]] if own and own[0] else []):
+        row = conn.execute("SELECT transaction_id, amount, iso_currency, pending, category, category_id, is_income, "
+                           "is_transfer, merchant_name, name, category_source FROM v_transactions WHERE transaction_id = ?",
+                           (transaction_id,)).fetchone()
     if row is None:
         raise TxMetaError(f"unknown transaction {transaction_id[:80]!r}", 404, "transaction_id")
     return row
@@ -247,6 +252,7 @@ def all_tags(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     return [{"name": r[0], "count": r[1]} for r in conn.execute(
         "SELECT tg.name, COUNT(t.transaction_id) AS n FROM tags tg JOIN transaction_tags tt ON tt.tag_id = tg.id "
         "JOIN transactions t ON t.transaction_id = tt.transaction_id AND t.removed = 0 "
+        f"AND {account_policy_sql('t', section='transactions')} "
         "GROUP BY tg.id ORDER BY n DESC, tg.name COLLATE NOCASE")]
 
 
@@ -293,6 +299,8 @@ def clean_filters(conn: sqlite3.Connection, value: Any) -> dict[str, str | list[
                 raise TxMetaError(f"unknown category {v[:80]!r}", field="filters")
             if k == "group" and not conn.execute("SELECT 1 FROM category_groups WHERE name = ?", (v,)).fetchone():
                 raise TxMetaError(f"unknown category group {v[:80]!r}", field="filters")
+            if k == "account" and v not in {a["id"] for a in visibility.filter_accounts(conn)}:
+                raise TxMetaError("that account isn't connected any more, or has no transactions", field="filters")
             if k == "tag":
                 v = clean_tag(v)
             if v and v.casefold() not in {x.casefold() for x in vals}:

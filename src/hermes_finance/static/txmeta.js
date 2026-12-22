@@ -26,7 +26,7 @@
 
   // ---- saved filters ----------------------------------------------------------------------------------------------
   // polish P1: category, group and tag are lists (a saved one keeps a single name as text), uncategorized is '1'
-  const LISTS = ['category', 'group', 'tag'];
+  const LISTS = ['category', 'group', 'tag', 'account'];
   const many = (v) => (Array.isArray(v) ? v : v ? [v] : []);
   const active = () => {
     const f = TX.filters || {};
@@ -56,7 +56,7 @@
       const on = same(x.filters, f);
       const chip = h('span', {class: `sfchip${on ? ' on' : ''}`},
         h('button', {class: 'sfgo', type: 'button', 'aria-pressed': String(on), title: describe(x.filters),
-          onclick: () => updateTx({q: '', category: [], group: [], uncategorized: false, bank: '', tag: [], source: '', kind: 'all', ...x.filters}, true)},
+          onclick: () => updateTx({q: '', category: [], group: [], uncategorized: false, bank: '', account: [], tag: [], source: '', kind: 'all', ...x.filters}, true)},
         icon(x.filters.tag && Object.keys(x.filters).length === 1 ? 'tag' : 'bookmark'), x.name,
         x.count != null ? h('span', {class: 'cnt'}, String(x.count)) : null),
         h('button', {class: 'sfx', type: 'button', 'aria-label': `Delete the saved filter ${x.name}`, onclick: () => confirmDelete(x)}, icon('x')));
@@ -72,7 +72,7 @@
 
   function describe(f) {
     const cats = [f.uncategorized ? 'Uncategorized' : null, ...many(f.group).map((g) => `${g} (all)`), ...many(f.category)].filter(Boolean);
-    return [f.q ? `"${f.q}"` : null, cats.join(' or '), f.bank, many(f.tag).length ? `tagged ${many(f.tag).join(' or ')}` : null,
+    return [f.q ? `"${f.q}"` : null, cats.join(' or '), f.bank, many(f.account).map((id) => X.accountTotals.name(id)).join(' or '), many(f.tag).length ? `tagged ${many(f.tag).join(' or ')}` : null,
       f.source ? ({paychecks: 'Paychecks', interest_tax_refunds: 'Interest and tax refunds', other: 'Other income'}[f.source] || f.source)
         : f.kind ? {review: 'needs review', spend: 'spending', income: 'income', transfers: 'transfers'}[f.kind] : null].filter(Boolean).join(' · ');
   }
@@ -89,7 +89,7 @@
   function saveSheet(f) {
     const picked = [...many(f.group), ...many(f.category), f.uncategorized ? 'Uncategorized' : null].filter(Boolean);
     const name = h('input', {id: 'sf-name', maxlength: '60', 'aria-label': 'Name', placeholder: 'e.g. Amazon this year',
-      value: (f.q ? f.q : f.tag ? `Tagged: ${many(f.tag).join(', ')}` : picked.join(', ') || f.bank || '').slice(0, 60)});
+      value: (f.q ? f.q : f.tag ? `Tagged: ${many(f.tag).join(', ')}` : picked.join(', ') || f.bank || many(f.account).map((id) => X.accountTotals.name(id)).join(', ')).slice(0, 60)});
     const err = h('p', {class: 'ferr', role: 'alert'});
     const save = async () => {
       try {

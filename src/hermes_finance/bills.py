@@ -105,8 +105,8 @@ def parse_usually(value: Any) -> tuple[float, float] | None:
 # --- merchants ------------------------------------------------------------------------------------------------------
 
 def merchants(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
-    """Every merchant money went out to (and every tracked one): key -> {name (as shown, the latest), names (the
-    statement names too, casefolded)}."""
+    """Every merchant money went out to (and every tracked one, unless only a hidden account paid it): key -> {name (as
+    shown, the latest), names (the statement names too, casefolded)}."""
     out: dict[str, dict[str, Any]] = {}
     for r in conn.execute(f"SELECT merchant_name, name FROM v_transactions v WHERE spend > 0 AND {insights.currency_sql(conn)} "
                           "ORDER BY date, transaction_id"):
@@ -117,7 +117,8 @@ def merchants(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
         m["name"] = (r["merchant_name"] or r["name"]).strip()
         m["names"] |= {key, (r["name"] or "").strip().casefold()} - {""}
     for t in insights.tracked_rows(conn):
-        out.setdefault(t["merchant_key"], {"name": t["merchant"], "names": {t["merchant_key"]}})
+        if t["merchant_key"] not in out and insights.start_counts(conn, t, [t["merchant_key"]]):
+            out[t["merchant_key"]] = {"name": t["merchant"], "names": {t["merchant_key"]}}
     return out
 
 

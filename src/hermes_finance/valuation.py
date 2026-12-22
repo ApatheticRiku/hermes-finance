@@ -1399,7 +1399,7 @@ def _synced_loan(conn: sqlite3.Connection, account_id: str, today: date) -> dict
     """A synced loan in linked_loan()'s shape. Payment, rate and next payment are the bank's own or None. The payoff is
     worked out from them as the Loans & debt page does, but only when the bank reports both the payment and the rate:
     without a rate it would be a guess that leaves out the interest. A carried-forward balance gives none either.
-    `excluded`: the account policy leaves it out, so the Accounts page has no row for it."""
+    `excluded`: it's left out as a SimpleFIN duplicate, so the Accounts page has no row for it. A hidden one never gets here."""
     found = manual.synced_loans(conn, account_id)
     if not found:
         return None
@@ -1417,7 +1417,9 @@ def _synced_loan(conn: sqlite3.Connection, account_id: str, today: date) -> dict
 
 def linked_loan(conn: sqlite3.Connection, row: sqlite3.Row, today: date) -> dict[str, Any] | None:
     """The loan linked to this car / property: a manual one (manual_accounts.linked_loan_id) if it's still active, or a
-    synced one (linked_account_id) if its bank is still connected."""
+    synced one (linked_account_id) if its bank is still connected. None for a hidden one (manual.loan_hidden says so)."""
+    if manual.loan_hidden(conn, row):
+        return None   # a hidden loan's balance isn't in any figure, so it isn't in the equity either
     if row["linked_account_id"]:
         return _synced_loan(conn, row["linked_account_id"], today)
     if not row["linked_loan_id"]:
@@ -1500,7 +1502,8 @@ def detail(conn: sqlite3.Connection, account_id: Any, today: date) -> dict[str, 
         "title": vehicle_title(row, d) if kind == "vehicle" else row["name"], "currency": currency,
         "value": value, "table": table, "source_line": source_line,
         "sell": ({"label": SELL_URL[kind][0], "url": SELL_URL[kind][1]} if kind in SELL_URL else None),
-        "loan": loan, "linked_loan_id": row["linked_loan_id"], "linked_account_id": row["linked_account_id"],
+        "loan": loan, "loan_hidden": manual.loan_hidden(conn, row),   # hidden: nothing about it but that
+        "linked_loan_id": row["linked_loan_id"], "linked_account_id": row["linked_account_id"],
         "history": points,
         "photo": photos.view(conn, row),
         "notes": {"odometer": v["odometer_hint"],

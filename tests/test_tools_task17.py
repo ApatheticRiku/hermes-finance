@@ -73,6 +73,7 @@ READ_CALLS = [
     ("finance_goals", {}), ("finance_transactions", {"tag": "trip"}),  # TASK-19
     ("finance_rules", {}),  # TASK-24
     ("finance_categories", {}),  # v23
+    ("finance_account_visibility", {}),  # #47
 ]
 # bad arguments: the same message everywhere (the CLI: "error: <it>" on stderr, exit 2)
 READ_ERRORS = [
@@ -130,7 +131,8 @@ def test_the_tools_defaults_and_arguments_are_the_cli_flags(capsys):
         "finance_holdings": "holdings", "finance_cashflow": "cashflow", "finance_status": "status",
         "finance_reports_spending": "reports-spending", "finance_reports_cashflow": "reports-cashflow",
         "finance_reports_forecast": "reports-forecast",
-        "finance_goals": "goals", "finance_rules": "rules", "finance_categories": "categories"}
+        "finance_goals": "goals", "finance_rules": "rules", "finance_categories": "categories",
+        "finance_account_visibility": "accounts"}
     assert all(len(t.description) <= 260 for t in tooldefs.TOOLS.values())          # sent on every API call
 
 
@@ -195,8 +197,8 @@ def _costco(path: Path) -> str:
                       "ORDER BY date LIMIT 1")[0][0]
 
 
-def test_the_approval_hook_asks_for_exactly_the_seven_writes(demo, plugin):
-    """(TASK-21: finance_track_bill was the fourth; v23: create / update / delete category are the fifth to seventh.)"""
+def test_the_approval_hook_asks_for_exactly_the_eight_writes(demo, plugin):
+    """(TASK-21: finance_track_bill was the fourth; v23: create / update / delete category are the fifth to seventh; #47: which accounts count.)"""
     [hook] = plugin.hooks["pre_tool_call"]
     conn = db.connect(demo)
     with conn:
@@ -211,12 +213,14 @@ def test_the_approval_hook_asks_for_exactly_the_seven_writes(demo, plugin):
               "finance_track_bill": {"action": "track", "merchant": "netflix", "every": "1m"},
               "finance_create_category": {"name": "Camp", "icon": "tent"},
               "finance_update_category": {"name": "Coffee", "icon": "tent"},
-              "finance_delete_category": {"name": "Kids", "move_to": "Other"}}
+              "finance_delete_category": {"name": "Kids", "move_to": "Other"},
+              "finance_set_account_visibility": {"action": "count", "account": "anything"}}
     assert set(writes) == set(tooldefs.WRITES)
     messages = {}
     for name, args in writes.items():
         directive = hook(tool_name=name, args=args, task_id="t", session_id="s", tool_call_id="c")   # extra kwargs
-        assert set(directive) == {"action", "message"} and directive["action"] == "approve", name
+        own_key = {"rule_key"} if name == "finance_set_account_visibility" else set()   # asked every time
+        assert set(directive) == {"action", "message"} | own_key and directive["action"] == "approve", name
         messages[name] = directive["message"]
     assert re.fullmatch(r"File the transaction \d{4}-\d\d-\d\d · Costco · \$[\d,.]+ under Other Shopping \(now Groceries, set by "
                         r"plaid\)\. It becomes your decision: rules and the AI won't change it\.",
@@ -231,6 +235,9 @@ def test_the_approval_hook_asks_for_exactly_the_seven_writes(demo, plugin):
     assert messages["finance_create_category"] == "Add a spending category Camp in Misc with the tent icon."
     assert messages["finance_update_category"] == "For Coffee: change its icon to tent."
     assert messages["finance_delete_category"] == "Delete Kids. Nothing to move."
+    assert messages["finance_set_account_visibility"] == (
+        "Count the hidden account 'anything' in every total, report and agent answer again. If no hidden account matches, "
+        "nothing changes.")
     assert hook(tool_name="finance_set_cap", args={"category": "Eating Out", "monthly_cap": None}, task_id="t") == \
         {"action": "approve", "message": "Clear the monthly budget cap on Eating Out (now $250)."}
     assert sha(demo) == before                                                        # asking changes nothing

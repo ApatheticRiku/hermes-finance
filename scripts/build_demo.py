@@ -770,7 +770,7 @@ def collect(db_path: Path, today: date) -> dict:
         (core if status == 200 else errors)[fkey(path, params)] = payload if status == 200 else {"status": status, "body": payload}
         return payload
 
-    for path in ("/api/status", "/api/accounts", "/api/categories", "/api/recurring", "/api/manual", "/api/investments",
+    for path in ("/api/status", "/api/accounts", "/api/accounts/visibility", "/api/categories", "/api/recurring", "/api/manual", "/api/investments",
                  "/api/debt", "/api/settings", "/api/settings/page", "/api/goals", "/api/tags", "/api/alpaca", "/api/rules",
                  "/api/category-groups", "/api/chat", "/api/setup", "/api/setup/suggestions", "/api/mcp/tokens", "/api/auth/state", "/api/sync"):
         put(path)
@@ -847,12 +847,15 @@ def collect(db_path: Path, today: date) -> dict:
     codes = sqlite3.connect(db_path)
     try:
         detailed = dict(codes.execute("SELECT transaction_id, pfc_detailed FROM transactions"))
+        account_of = dict(codes.execute("SELECT transaction_id, account_id FROM transactions"))
     finally:
         codes.close()
     income_sources = {r['transaction_id']: reports._income_source(detailed.get(r['transaction_id'])) for r in tx_all if r['is_income']}
     tx_data = {'rows': tx_all, 'orders': orders, 'coverage_month': tx_base['coverage_month'],
                'tags': tx_base['facets']['tags'],
                'income_sources': income_sources,
+               'accounts': [{k: v for k, v in x.items() if k != 'count'} for x in tx_base['facets']['accounts']],   # ?account=
+               'account_of': {r['transaction_id']: account_of[r['transaction_id']] for r in tx_all},
                'groups': {cat['name']: g['name'] for g in core['/api/category-groups']['groups'] for cat in g['categories']}}
     from hermes_finance import prefs
     conn = sqlite3.connect(db_path)

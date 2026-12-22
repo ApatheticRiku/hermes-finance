@@ -181,7 +181,8 @@ the child's whole process group. On Windows it stops only the child. See [PDF st
   is only saved as a pending action. Nothing changes until you approve it in Settings → Connect other agents. See
   [AI modes](ai-modes.md#mcp-server).
 - **The Hermes plugin** asks for your approval before each write, and blocks writes in scheduled jobs and on
-  unattended platforms.
+  unattended platforms. Answer "session" or "always" and Hermes stops asking for that tool, except for hiding an
+  account or counting it again: it asks every time, unless you turned Hermes's approvals off.
 - **The Ask panel** shows a write as an approval card. Nothing is applied until you tap Approve.
 - **Deleting a categorization rule** has no agent tool: only you can do it, in Settings or with `finance rules delete`.
 

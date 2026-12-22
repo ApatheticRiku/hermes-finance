@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any, Callable
 
-from . import classify, config, insights, secretstore, simplefin
+from . import classify, config, insights, secretstore, simplefin, visibility
 from . import sync as bank_sync
 from .db import now
 
@@ -96,7 +96,6 @@ COVERAGE_KEY = "simplefin.coverage_start"
 LAST_SUCCESS_KEY = "simplefin.last_success"
 DAILY_MINUTE_KEY = "simplefin.daily_minute"
 DISCONNECTED_KEY = "simplefin.disconnected"
-DUPLICATES_KEY = "simplefin.duplicate_pairs"
 LAST_ERRORS_KEY = "simplefin.last_errors"
 LAST_RESULT_KEY = "simplefin.last_result"
 STATE_VERSION = 1
@@ -304,15 +303,7 @@ def _duplicate_of(conn: sqlite3.Connection, account: simplefin.Account, connecti
 
 
 def _duplicate_pairs(conn: sqlite3.Connection) -> list[dict]:
-    pairs = _get(conn, DUPLICATES_KEY, [])
-    return [p for p in pairs if isinstance(p, dict) and p.get("simplefin") and p.get("plaid")]
-
-
-def _save_pairs(conn: sqlite3.Connection, pairs: list[dict]) -> None:
-    if pairs:
-        _set(conn, DUPLICATES_KEY, pairs)
-    else:
-        _del(conn, DUPLICATES_KEY)
+    return visibility.pairs(conn)   # saved with the list they decide: visibility.save_duplicates
 
 
 # --- claim ---------------------------------------------------------------------------------------------
@@ -448,7 +439,9 @@ def pending(conn: sqlite3.Connection) -> dict | None:
 # --- confirm -------------------------------------------------------------------------------------------
 
 def _allocated(conn: sqlite3.Connection) -> set[str]:
-    return set(insights.excluded_accounts(conn))
+    """SimpleFIN's own list of accounts that don't count. The ones the owner hid are another list (visibility.py), so
+    nothing here can count one of those again."""
+    return visibility.duplicates(conn)
 
 
 def _choose(choice: dict | None, account: simplefin.Account) -> tuple[bool, str, str]:
@@ -576,8 +569,7 @@ def confirm(conn: sqlite3.Connection, choices: dict[str, dict], transport: simpl
             policy.discard(aid)
     if not added:
         raise SimpleFinRefused("Add at least one account, or close this and paste a new setup token later.")
-    insights.save_excluded_accounts(conn, sorted(policy))
-    _save_pairs(conn, pairs)
+    visibility.save_duplicates(conn, policy, pairs)
     _del(conn, PENDING_KEY)
     _set(conn, DISCONNECTED_KEY, None)
     seen: set[str] = set()                                # one run: its windows count each transaction once
@@ -1160,7 +1152,7 @@ def status(conn: sqlite3.Connection, today: date | None = None) -> dict[str, Any
     pairs = _duplicate_pairs(conn)
     live_ids = {a["account_id"] for a in live_accounts}
     need_review = [p for p in pairs if not p.get("picked") and p["simplefin"] in live_ids]
-    policy = _allocated(conn)
+    policy = set(insights.excluded_accounts(conn))        # left out for either reason
     state = _state_of(conn)
     errors = _get(conn, LAST_ERRORS_KEY, [])
     disconnected = _get(conn, DISCONNECTED_KEY)
@@ -1215,8 +1207,7 @@ def disconnect(conn: sqlite3.Connection) -> dict[str, Any]:
             policy.discard(pair["plaid"])
         elif pair.get("picked") == "not_duplicate":
             policy.discard(pair["plaid"])                 # the SimpleFIN copy stays out until a reconnect confirms it
-    _save_pairs(conn, pairs)
-    insights.save_excluded_accounts(conn, sorted(policy))
+    visibility.save_duplicates(conn, policy, pairs)
     with conn:
         conn.execute("UPDATE items SET removed_at = ?, status = 'error', error_code = 'SIMPLEFIN_DISCONNECTED', "
                      "error_message = 'Removed on this computer.' WHERE provider = ? AND removed_at IS NULL",
@@ -1255,6 +1246,5 @@ def pick_duplicate_source(conn: sqlite3.Connection, simplefin_account_id: str, p
             policy.discard(simplefin_account_id)
             policy.discard(plaid_account_id)
     pair["picked"] = choice                               # kept: a reconnect honours it and it leaves the review list
-    _save_pairs(conn, pairs)
-    insights.save_excluded_accounts(conn, sorted(policy))
+    visibility.save_duplicates(conn, policy, pairs)
     return status(conn)

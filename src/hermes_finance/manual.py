@@ -35,7 +35,7 @@ import sqlite3
 from datetime import date
 from typing import Any
 
-from . import enablebanking, insights
+from . import enablebanking, insights, visibility
 from .classify import atomic
 from .db import account_policy_sql, ais_balance_state, ais_unshared, display_currency, now
 
@@ -303,10 +303,35 @@ def rows(conn: sqlite3.Connection, include_archived: bool = False) -> list[sqlit
 
 def synced_loans(conn: sqlite3.Connection, account_id: str | None = None) -> list[dict[str, Any]]:
     """The loans and mortgages of the connected logins (or just `account_id`): name, bank, balance (None when the bank
-    reports none) and what `liabilities` has for them. One left out by the account policy is still here, as a manual
-    loan left out by it is: the policy is about totals, a link changes none. One its bank no longer shares isn't: no
-    sync can refresh it. `retained_booked`: its balance is carried forward from `booked_as_of`, not a current one. That
-    includes a loan whose bank consent has expired, from the deadline on, until a sync after the renewal."""
+    reports none) and what `liabilities` has for them. Never one the owner hid (#47). One left out only as a SimpleFIN
+    duplicate is still here: a link changes no total. One its bank no longer shares isn't: no sync can refresh it.
+    `retained_booked`: its balance is carried forward from `booked_as_of`, not a current one. That includes a loan whose
+    bank consent has expired, from the deadline on, until a sync after the renewal."""
+    hidden = visibility.hidden(conn)
+    return [x for x in _connected_loans(conn, account_id) if x["id"] not in hidden]
+
+
+def loan_hidden(conn: sqlite3.Connection, row: sqlite3.Row | dict[str, Any]) -> bool:
+    """Whether the loan this car / home is linked to is one the owner hid. The link itself stays, so counting the loan
+    again brings the same equity back. A loan that is gone (bank disconnected, archived) isn't hidden, it's gone."""
+    if row["linked_account_id"]:
+        return _hidden_synced_loan(conn, row["linked_account_id"])
+    if not row["linked_loan_id"] or insights.manual_nw_id(row["linked_loan_id"]) not in visibility.hidden(conn):
+        return False
+    return conn.execute("SELECT 1 FROM manual_accounts WHERE id = ? AND kind = 'loan' AND archived_at IS NULL",
+                        (row["linked_loan_id"],)).fetchone() is not None
+
+
+def _hidden_synced_loan(conn: sqlite3.Connection, account_id: str) -> bool:
+    """Whether this is a hidden loan of a login that is still connected. Hidden wins over what its bank consent says: one
+    the bank stopped sharing is still hidden, on a read-only connection too, which can't tell (ais_unshared)."""
+    return account_id in visibility.hidden(conn) and conn.execute(
+        "SELECT 1 FROM accounts a JOIN items i ON i.item_id = a.item_id "
+        "WHERE a.account_id = ? AND a.type = 'loan' AND i.removed_at IS NULL", (account_id,)).fetchone() is not None
+
+
+def _connected_loans(conn: sqlite3.Connection, account_id: str | None = None) -> list[dict[str, Any]]:
+    """synced_loans(), the hidden ones too."""
     from . import report  # it imports modules that import this one
     banks = report.connection_labels(conn)
     display = display_currency(conn)
@@ -336,14 +361,15 @@ def synced_loans(conn: sqlite3.Connection, account_id: str | None = None) -> lis
 
 
 def loan_options(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    """What the car / home form's loan picker offers: the active manual loans, then the synced ones. `synced` says which
-    field takes the id: linked_loan_id (manual) or linked_account_id (synced). A synced one also says whether its balance
-    is carried forward (synced_loans), so the form doesn't promise equity from it."""
+    """What the car / home form's loan picker offers: the active manual loans, then the synced ones, without the hidden
+    ones. `synced` says which field takes the id: linked_loan_id (manual) or linked_account_id (synced). A synced one also
+    says whether its balance is carried forward (synced_loans), so the form doesn't promise equity from it."""
+    hidden = visibility.hidden(conn)
     display = display_currency(conn)
     keys = ("id", "name", "institution", "mask", "balance", "currency", "retained_booked", "booked_as_of")
     mine = [{"id": r["id"], "name": r["name"], "institution": r["institution"], "mask": None, "balance": r["balance"],
              "currency": (r["currency"] or display).strip().upper(), "synced": False}
-            for r in rows(conn) if r["kind"] == "loan"]
+            for r in rows(conn) if r["kind"] == "loan" and insights.manual_nw_id(r["id"]) not in hidden]
     return mine + [{**{k: x[k] for k in keys}, "synced": True} for x in synced_loans(conn)]
 
 
@@ -593,8 +619,12 @@ def _history_row(conn: sqlite3.Connection, account_id: int, day: str, balance: f
                  (account_id, day, balance))
 
 
-def _check_loan_link(conn: sqlite3.Connection, loan_id: int | None) -> None:
-    """A vehicle / property may only be linked to an active manual loan."""
+HIDDEN_LOAN = "That loan is hidden from your totals: count it again first (Settings, Accounts in totals), or pick another"
+
+
+def _check_loan_link(conn: sqlite3.Connection, loan_id: int | None, kept: int | None = None) -> None:
+    """A vehicle / property may only be linked to an active manual loan, and not newly to a hidden one (`kept`: the link
+    it already has, which hiding never clears)."""
     if loan_id is None:
         return
     r = conn.execute("SELECT kind, archived_at FROM manual_accounts WHERE id = ?", (loan_id,)).fetchone()
@@ -602,12 +632,18 @@ def _check_loan_link(conn: sqlite3.Connection, loan_id: int | None) -> None:
         raise ManualError("Loan must be one of your loans (or none)", "linked_loan_id")
     if r["archived_at"]:
         raise ManualError("That loan is archived: pick an active one (or none)", "linked_loan_id")
+    if loan_id != kept and insights.manual_nw_id(loan_id) in visibility.hidden(conn):
+        raise ManualError(HIDDEN_LOAN, "linked_loan_id")
 
 
 def _check_synced_link(conn: sqlite3.Connection, account_id: str | None) -> None:
-    """A vehicle / property may only be linked to a synced account of type loan whose connection is still there."""
-    if account_id is not None and not synced_loans(conn, account_id):
-        raise ManualError("Synced loan must be a loan from a connected bank (or none)", "linked_account_id")
+    """A vehicle / property may only be linked to a synced account of type loan whose connection is still there, and
+    that isn't hidden."""
+    if account_id is None or synced_loans(conn, account_id):
+        return
+    if _hidden_synced_loan(conn, account_id):
+        raise ManualError(HIDDEN_LOAN, "linked_account_id")
+    raise ManualError("Synced loan must be a loan from a connected bank (or none)", "linked_account_id")
 
 
 def _one_loan(clean: dict[str, Any]) -> dict[str, Any]:
@@ -697,9 +733,9 @@ def _edit(conn: sqlite3.Connection, account_id: Any, data: dict[str, Any], today
     clean = validate(kind, {k: v for k, v in data.items() if k != "kind"}, today, partial=True)
     merged = {c: row[c] for c in COLUMNS} | clean | _one_loan(clean)
     if "linked_loan_id" in clean:
-        _check_loan_link(conn, clean["linked_loan_id"])
+        _check_loan_link(conn, clean["linked_loan_id"], kept=row["linked_loan_id"])
     # The link it already has is kept without a check: a form that sends every field must still save while the bank is
-    # disconnected, and must not drop a link that works again when the bank is back.
+    # disconnected or the loan hidden, and must not drop a link that works again when it is back.
     if clean.get("linked_account_id") != row["linked_account_id"]:
         _check_synced_link(conn, clean.get("linked_account_id"))
     for field in REQUIRED[kind]:
@@ -1050,9 +1086,11 @@ def summary(conn: sqlite3.Connection, today: date, include_archived: bool = Fals
         from . import config
         free = config.free_sources(conn=conn)  # read once for the whole list (TASK-18: with the Settings switches)
     items = [describe(conn, r, today, free=free) for r in all_rows]
-    policy = set(insights.excluded_accounts(conn))   # the account policy: kept, and left out of every total
+    policy = set(insights.excluded_accounts(conn, "networth"))   # the account policy: kept, and left out of every total
     for x in items:
         x["excluded"] = insights.manual_nw_id(x["id"]) in policy
+        if x["kind"] in VALUE_KINDS:
+            x["loan_hidden"] = loan_hidden(conn, x)   # the form keeps the link and names nothing (#47)
     live = [x for x in items if not x["archived_at"]]
     counted = [x for x in live if not x["excluded"]]
     display = display_currency(conn)

@@ -523,7 +523,7 @@ def test_goals_text_names_the_policy_instead_of_a_missing_account(conn):
     insights.save_excluded_accounts(conn, ["acc_goal"])
     text = goals.text(goals.payload(conn, TODAY))
     line = next(x for x in text.splitlines() if x.startswith("#") and "Rainy day" in x)
-    assert "excluded by the account policy" in line
+    assert "hidden from your totals" in line
     assert "isn't there any more" not in text
     assert "$" not in line
 
@@ -536,7 +536,7 @@ def test_an_earmark_edit_on_an_excluded_account_names_the_policy(conn):
     insights.save_excluded_accounts(conn, ["acc_goal"])
     with pytest.raises(goals.GoalError) as raised:
         goals.edit(conn, g["id"], {"earmark": 250}, TODAY)
-    assert "account policy" in str(raised.value)
+    assert "its account is hidden from your totals" in str(raised.value)
     assert "isn't there any more" not in str(raised.value)
     assert raised.value.field == "earmark"
 

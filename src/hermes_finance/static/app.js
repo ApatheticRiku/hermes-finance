@@ -710,6 +710,7 @@
   // addOptions: rows pushed onto the Add account chooser; addSteps: its extra steps by name.
   const HOOKS = {tiles: () => [], txTags: () => null, txCat: () => null, budgetLabel: () => null, budgetExtra: () => null,
     budgetNote: () => null,
+    leftNote: () => null,   // #47 (accounttotals.js): "2 accounts left out", the last line under a page's figure
     budgetsBody: () => [],  // polish P2A (budgets.js): the Budgets page under the summary
     capEditorExtra: () => null, acctRow: () => null, investRow: () => null, bankRow: () => null, addOptions: [], addSteps: {},
     billSheet: () => {},    // TASK-21 (bills.js): a Recurring row opens its bill sheet
@@ -860,7 +861,7 @@
     return !g.custom.count ? 'off' : g.custom.count < g.count ? 'part' : 'on';
   }
   const notCounted = () => tag('Not counted', 'nct', 'Not counted in the Custom net worth');  // shown in Custom only
-  const notCountedPolicy = () => tag('Not counted', 'nct', 'Not counted: excluded by the account policy');
+  const notCountedPolicy = () => tag('Not counted', 'nct', 'Not counted: left out in Settings, Accounts in totals');
   const manualCountedTag = (m) => m.excluded ? notCountedPolicy() : leftOut(manualNwId(m.id)) ? notCounted() : null;
   function ownOwe(w) {  // the Own / Owe bar's two parts (negative assets show no green)
     const own = Math.max(w.assets, 0);
@@ -2626,9 +2627,11 @@
     const option = (l) => h('option', {value: l.key, selected: value === l.key}, titled(nameOf(l), bankOf(l)) + figures(l) + held(l));
     const group = (label, list) => (list.length ? h('optgroup', {label}, list.map(option)) : null);
     // Its bank is disconnected or stopped sharing it: the link stays (it works again when the loan is back) until another
-    // choice is saved
-    const away = value.startsWith('synced:') && !loans.some((l) => l.key === value);
+    // choice is saved. A hidden loan (#47): only that it's one. Its link stays the same way
+    const hiddenLoan = Boolean(value && existing && existing.loan_hidden);
+    const away = !hiddenLoan && value.startsWith('synced:') && !loans.some((l) => l.key === value);
     const sel = h('select', {id, name: f.key, 'aria-describedby': `${eid} h-${f.key}`}, h('option', {value: ''}, 'None'),
+      hiddenLoan ? h('option', {value, selected: true}, 'A hidden account') : null,
       away ? h('option', {value, selected: true}, "A synced loan that isn't available now") : null,
       group('Synced from your banks', loans.filter((l) => l.synced)), group('Added by you', loans.filter((l) => !l.synced)));
     const hint = h('div', {class: 'hint', id: `h-${f.key}`});
@@ -2636,7 +2639,9 @@
       h('div', {class: 'inp sel'}, sel), err, hint);
     const explain = () => {
       const l = loans.find((x) => x.key === sel.value);
-      if (!loans.length && !away) {
+      if (hiddenLoan && sel.value === value) {
+        fill(hint, 'It is hidden from totals, so there is no equity to show. The link stays, and works again when you count the account.');
+      } else if (!loans.length && !away && !hiddenLoan) {
         fill(hint, 'No loans yet. Link the bank that holds it, or ',
           h('button', {class: 'lnk', type: 'button', onclick: () => wrap.leave('form:loan')}, 'add the loan by hand'), '.');
       } else if (away && sel.value === value) {
@@ -3623,13 +3628,13 @@
   const TX = {rows: [], total: 0, limit: 50, req: 0, filters: null, el: null, day: null};
   // polish P1: the picks that may repeat (any of them matches); the columns a header sorts by (the first click on one
   // goes its natural way: newest, A to Z, the biggest spend); an order is `${column}_${asc|desc}`, newest first by default
-  const TX_LISTS = ['category', 'group', 'tag'];
+  const TX_LISTS = ['category', 'group', 'tag', 'account'];
   const TX_COLS = [['date', 'Date', 'c-date', 'desc'], ['merchant', 'Merchant', 'c-m', 'asc'], ['account', 'Account', 'c-acct', 'asc'],
     ['category', 'Category', 'c-cat', 'asc'], ['amount', 'Amount', 'num', 'desc']];
   const TX_SORTS = TX_COLS.flatMap(([c]) => [`${c}_desc`, `${c}_asc`]);
-  const txParams = (f) => ({q: f.q, category: f.category, group: f.group, uncategorized: f.uncategorized ? '1' : '', bank: f.bank,
+  const txParams = (f) => ({q: f.q, category: f.category, group: f.group, uncategorized: f.uncategorized ? '1' : '', bank: f.bank, account: f.account,
     since: f.since, until: f.until, window: f.window, txmonth: f.txmonth, source: f.source, tag: f.tag, kind: f.kind === 'all' ? '' : f.kind, sort: f.sort === 'date_desc' ? '' : f.sort});
-  const txFiltered = (f) => Boolean(f.q || f.category.length || f.group.length || f.uncategorized || f.bank || f.tag.length
+  const txFiltered = (f) => Boolean(f.q || f.category.length || f.group.length || f.uncategorized || f.bank || f.account.length || f.tag.length
     || f.kind !== 'all' || f.source);
 
   // Window state lives in the hash. `month` remains the return context for ranges and automatic search.
@@ -3749,7 +3754,7 @@
     const kind = KINDS.some(([k]) => k === p.get('kind')) ? p.get('kind') : 'all';
     const list = (k) => [...new Set(p.getAll(k).filter(Boolean))];
     TX.filters = {q: p.get('q') || '', category: list('category'), group: list('group'), uncategorized: p.get('uncategorized') === '1',
-      bank: p.get('bank') || '', tag: list('tag'), kind, since: p.get('since') || '', until: p.get('until') || '',
+      bank: p.get('bank') || '', account: list('account'), tag: list('tag'), kind, since: p.get('since') || '', until: p.get('until') || '',
       window: p.get('window') || '', txmonth: p.get('txmonth') || '', source: p.get('source') || '', sort: TX_SORTS.includes(p.get('sort')) ? p.get('sort') : 'date_desc'};
     fill($('page'), h('div', {class: 'fbar'}, skel('sk-line')), skeleton(['card s3']));
     const [cats, accts] = await Promise.all([ensureCategories(), ensureAccounts().catch(() => null)]);
@@ -3778,7 +3783,7 @@
       h('p', {class: 'rgnote', hidden: true}),
       h('p', {class: 'rgsummary', hidden: true, 'aria-live': 'polite'}),
       h('table', {class: 'tx'}, h('thead', {}, head), tbody),
-      more);
+      more, h('div', {class: 'txleft'}, HOOKS.leftNote('Transactions')));
     await loadTx(tk, true);
   }
 
@@ -4101,7 +4106,8 @@
         h('div', {class: 'sp'},
           h('h3', {}, h('span', {class: 'hi'}, glyph('target')), h('span', {class: 'ttl'}, 'Suggested budgets')),
           h('div', {class: 'big md v'}, money(total), h('span', {class: 'unit'}, ` a month · ${plural(suggested.length, 'category', 'categories')}`)),
-          h('div', {class: 'sub'}, `Based on what you spent in ${d.suggestions.months.map(monthShort).join(', ')}, rounded up. Nothing changes until you tap Use.`)),
+          h('div', {class: 'sub'}, `Based on what you spent in ${d.suggestions.months.map(monthShort).join(', ')}, rounded up. Nothing changes until you tap Use.`),
+          HOOKS.leftNote('Budgets')),
         h('button', {class: 'cbtn', type: 'button', onclick: () => confirmApplyAll(pending)}, `Use all ${pending.length}`));
     } else {
       const over = b.left < 0;
@@ -4115,7 +4121,8 @@
               : [h('b', {class: b.left > 0 ? 'pos' : ''}, money(b.left)), ' left'],
             !over && b.per_day != null && b.days_left ? ` · about ${money(b.per_day)} a day` : ''),
           h('div', {class: 'sub dim'}, `${money(b.under)} left in ${plural(b.under_count, 'budget')}`,
-            b.over ? [' · ', h('span', {class: 'bad'}, `${money(b.over_amount)} over in ${b.over}`)] : null))) : null;
+            b.over ? [' · ', h('span', {class: 'bad'}, `${money(b.over_amount)} over in ${b.over}`)] : null),
+          HOOKS.leftNote('Budgets'))) : null;
     }
     // polish P2A: the page's body (the grouped Planned / Spent / Left table, the "No budget yet" list and the move banner)
     // is budgets.js's; the summary above and the cap editor / suggestion helpers below stay here.
@@ -4192,7 +4199,7 @@
     const grid = h('div', {class: 'grid'},
       card({cls: 's2', title: 'Bills', icon: 'receipt', rgb: RGB.cyan},
         h('p', {class: 'sub recurring-total'}, `${money2(d.monthly_totals.bill)} a month`),
-        bills.length ? bills.map((r) => row(r)) : empty('bills')),
+        bills.length ? bills.map((r) => row(r)) : empty('bills'), HOOKS.leftNote('Bills')),
       subsCard);
     fill($('page'), card({title: 'Next 30 days', icon: 'calendar', rgb: RGB.acc, extra: small(`${money2(upcomingTotal)} expected`)}, timeline), grid);
     pack(grid);
@@ -4438,7 +4445,7 @@
     const worth = card({cls: `s2${nw.history.length >= 2 ? ' grow' : ''}`, title: 'Net worth', icon: 'landmark', rgb: RGB.ok, extra: [nwSeg(), what]},
       h('div', {class: 'herohead'}, big, retained.length ? pill('warn sm', 'clock', `${plural(retained.length, 'booked balance')} carried forward`) : null,
         stale.length ? pill('warn sm', 'clock', `${plural(stale.length, 'balance')} to update`) : null),
-      note, split, ownowe, transit, groups, trend);
+      note, split, ownowe, transit, groups, trend, HOOKS.leftNote('Net worth'));
     let drawn = false;
     nwView('accounts', worth, () => {
       const w = worthOf(nw);
@@ -4710,7 +4717,7 @@
     const head = h('div', {class: 'nwhead'},
       h('div', {class: 'shd'}, h('h2', {id: 'sheet-title'}, 'Custom net worth'), closeBtn()),
       h('p', {}, 'Switch off what shouldn’t count. Changes save when you close.'),
-      policyExcluded ? h('p', {class: 'nwnote'}, `${plural(policyExcluded, 'account')} excluded by the account policy, so not counted here`) : null,
+      policyExcluded ? h('p', {class: 'nwnote'}, `${plural(policyExcluded, 'account')} left out in Settings, so not counted here`) : null,
       h('div', {class: 'nwprev'}, h('div', {class: 'nwpl'}, h('span', {}, 'Custom'), count), h('div', {'aria-live': 'polite'}, figure), bar, ownowe, transit),
       h('div', {class: 'nwpre'}, h('span', {}, 'Start from'), presets.map(([btn]) => btn)));
     openSheet([head, h('div', {class: 'nwlist'}, sections.length ? sections : msgBox('No accounts yet', 'Connect a bank or add an account first.'))],
@@ -4878,6 +4885,11 @@
   function loanCard(d) {
     const title = d.kind === 'vehicle' ? 'Loan & equity' : 'Mortgage & equity';
     const l = d.loan;
+    if (d.loan_hidden) {
+      return card({cls: 'vd-eq', title, icon: 'wallet', rgb: RGB.ok},
+        h('p', {class: 'vd-why'}, 'Its loan is hidden from totals, so there is no equity to show.'),
+        h('div', {class: 'vd-foot'}, h('button', {class: 'lnk', type: 'button', onclick: () => HF.accountTotals.open()}, 'Accounts in totals')));
+    }
     if (!l) {
       return card({title, icon: 'wallet', rgb: RGB.ok}, msgBox('No loan linked', h('span', {}, 'Pick its loan in ',
         h('button', {class: 'lnk', type: 'button', onclick: () => openAdd(`edit:${d.id}`)}, 'Edit'), ' to see your equity.')));
@@ -4968,7 +4980,7 @@
   function detailsCard(d) {
     const t = d.details;
     const edit = () => h('button', {class: 'lnk', type: 'button', onclick: () => openAdd(`edit:${d.id}`)}, 'Edit');
-    const loan = d.loan ? `${d.loan.name}${d.loan.institution ? ` · ${d.loan.institution}` : ''}` : 'None linked';
+    const loan = d.loan ? `${d.loan.name}${d.loan.institution ? ` · ${d.loan.institution}` : ''}` : d.loan_hidden ? 'A hidden account' : 'None linked';
     const schedule = kv('Estimates', t.enabled ? `${t.provider_label}, monthly` : `${t.provider_label} is off`,
       t.next_check ? `next check ${fmtDate(t.next_check)}` : t.refresh_note ? isoDays(t.refresh_note) : null);
     let rows;
@@ -5101,7 +5113,8 @@
       d.prices_as_of ? `prices as of ${fmtDate(d.prices_as_of)}` : null, updated ? `updated ${ago(updated)}` : null].filter(Boolean).join(' · ');
     return card({cls: 's2 grow'}, h('div', {class: 'hdrow'}, h('h3', {}, h('span', {class: 'hi'}, glyph('linechart')),
       h('span', {class: 'ttl'}, 'Total investments')), seg),
-    h('div', {class: 'herohead'}, bigMoney(d.total), chipSlot), h('div', {class: 'sub'}, d.accounts.length ? sub : 'No investment accounts yet'), area);
+    h('div', {class: 'herohead'}, bigMoney(d.total), chipSlot), h('div', {class: 'sub'}, d.accounts.length ? sub : 'No investment accounts yet'),
+      area, HOOKS.leftNote('Investments & debt'));
   }
 
   // A share of the total, one decimal, signed: "−0.7%" for a negative residual (TASK-22f: it was left blank, and the
@@ -5246,7 +5259,7 @@
     h('div', {class: 'sub', style: {'margin-bottom': '18px'}}, h('b', {}, money2(d.monthly.total)), ' a month in payments',
       d.monthly.loans ? [' · ', h('b', {}, money2(d.monthly.loans)), ' loans'] : null,
       d.monthly.card_minimums ? [' + ', h('b', {}, money2(d.monthly.card_minimums)), ' card minimums'] : null),
-    h('div', {}, d.groups.map((g) => debtGroup(g, d))), debtStats(d));
+    h('div', {}, d.groups.map((g) => debtGroup(g, d))), debtStats(d), HOOKS.leftNote('Investments & debt'));
     const primary = d.loans.filter((l) => l.manual && !l.paid_off).sort((a, b) => b.balance - a.balance)[0];
     const stack = h('div', {class: 'stack'}, primary ? payoffCard(primary) : card({title: 'Track a loan', icon: 'flag', rgb: RGB.acc},
       ghostRow('plus', RGB.warn, 'Add a loan', 'See its payoff date and matched payments', null, {add: 'form:loan'})), upcomingDebtCard(d));
@@ -5530,7 +5543,7 @@
     pctOf, pad, asDate, monthName, monthShort, monthLabel, monthYear, todayISO, thisMonth, addMonths, fmtDate, daysFrom, relDay,
     daysAgo, ago, syncLabel, hue, CAT_GROUPS, PALETTE, CATI, CATG, catLabel, catColor, rgbOf, RGB, ACC, OK, WARN, BAD, SC, CUR, LOC, CINK, readInk,
     capStatus, avatar, ia, instShort, acctName, nameMask, ibadge, badge, gbadge, GROUP_ICON, ringOf, ring, ringPctOf, budgetRing, hairline, cal, pill, tag, track,
-    api, post, show, PAGES, S, RENDER, BOARDS, HOOKS, TX, KIND, openSheet, closeModal, closeBtn, backBtn, modal, trapFocus,
+    api, post, show, PAGES, S, RENDER, BOARDS, HOOKS, TX, KIND, SUBTYPE, openSheet, closeModal, closeBtn, backBtn, modal, trapFocus,
     help, helpBills, toast, hideToast, card, small, msgBox, emptyNote, ghostRow, skel, skeleton, errorCard, pack, lnk, hashFor, parseHash,
     route, refresh, syncNow, ensureAccounts, ensureCategories, categoriesChanged, loadAccounts, loadCounts, parseAmount, reloadBudgets, updateTx, loadTx,
     txParams, txWindowParams, txFiltered, slotInfo, opt, openAdd, connectBank, notCounted, leftOut, worthOf, customMode, applyCap, capEditor,

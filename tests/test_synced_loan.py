@@ -16,7 +16,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import audit_numbers  # noqa: E402
 from conftest import account, add_item
-from hermes_finance import api, cli, db, enablebanking, insights, manual, portfolio, sync, valuation
+from hermes_finance import api, cli, db, enablebanking, insights, manual, portfolio, sync, tooldefs, valuation, visibility
+from test_tools_task17 import READ_CALLS
 
 TODAY = date(2026, 11, 2)
 T = "2026-11-01T00:00:00Z"
@@ -436,6 +437,102 @@ def test_the_old_deadline_of_an_account_left_out_does_not_touch_the_loan(aisp):
     assert consent_state(aisp) == [True] * 3 and aisp.sync()["ok"]
 
 
+# --- a hidden loan whose balance isn't current (#47): hidden wins, and nothing else is said about it --------------------------
+
+STATES = {"expired": lambda a: a.deadline(EXPIRED), "not shared": lambda a: a.renew(CURRENT),
+          "carried forward": lambda a: a.renew(CURRENT, LOAN)}
+SECRETS = ("Home loan", "Example Bank", "300000", "300,000", "200000", "200,000", "2026-08-05", "Aug 5", "retained_booked",
+           "booked_as_of")
+
+
+def hide_the_bank(aisp, state):
+    """Both accounts hidden, so an agent may not name the bank either, and the loan's last balance on a day of its own."""
+    visibility.change(aisp.conn, hide=[r[0] for r in aisp.conn.execute("SELECT account_id FROM accounts")])
+    STATES[state](aisp)
+    with aisp.conn:
+        aisp.conn.execute("UPDATE ais_balance_state SET booked_as_of = '2026-08-05T10:00:00Z'")
+
+
+def told(answer):
+    return [x for x in SECRETS if x in json.dumps(answer, ensure_ascii=False)]
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+@pytest.mark.parametrize("state", STATES)
+def test_a_hidden_loan_is_hidden_whatever_its_consent_says(aisp, state, read_only):
+    with closing((db.connect_readonly if read_only else db.connect)(aisp.path())) as reader:
+        def answers():
+            return [valuation.detail(reader, aisp.home, aisp.today), api.accounts(reader, {}, aisp.today)["loan_options"],
+                    api.GET_ROUTES["/api/manual"](reader, {}, aisp.today)["accounts"]]
+        assert {"Home loan", "Example Bank", "300000", "200000", "booked_as_of"} <= set(told(answers()))    # what must go
+        hide_the_bank(aisp, state)
+        page, offered, rows = answers()
+        assert (page["loan"], page["loan_hidden"], page["linked_account_id"]) == (None, True, aisp.loan)
+        assert offered == [] and [m["loan_hidden"] for m in rows] == [True]
+        assert told([page, offered, rows]) == []
+
+
+@pytest.mark.parametrize("state", STATES)
+def test_the_command_line_and_agents_say_nothing_about_that_loan(aisp, state, capsys):
+    def said():
+        out = {}
+        for args in (["manual", "list"], ["manual", "list", "--json"]):
+            assert cli.main(args) == 0
+            out[" ".join(args)] = told(capsys.readouterr().out)
+        for name, args in READ_CALLS:
+            try:
+                answer = tooldefs.run_read(name, args, aisp.path(), aisp.today)
+            except tooldefs.ToolError as e:
+                answer = str(e)
+            out[name, json.dumps(args)] = told(answer)
+        return {k: v for k, v in out.items() if v}
+    assert {"manual list", "finance_loans", "finance_status"} <= {k if isinstance(k, str) else k[0] for k in said()}
+    hide_the_bank(aisp, state)
+    assert said() == {}
+
+
+@pytest.mark.parametrize("state", STATES)
+def test_saving_the_form_keeps_that_hidden_link_and_no_other_asset_can_take_it(aisp, state):
+    cabin = manual.create(aisp.conn, {"kind": "property", "name": "Cabin", "balance": 90000}, aisp.today)["id"]
+    hide_the_bank(aisp, state)
+    for data in ({"name": "Lake home"}, {"name": "Our home", "linked_account_id": aisp.loan}):   # the dashboard's, and every field
+        kept = api.manual_edit(aisp.conn, aisp.home, data, aisp.today)
+        assert (kept["name"], kept["linked_account_id"]) == (data["name"], aisp.loan)
+    with pytest.raises(api.ApiError, match="hidden from your totals"):
+        api.manual_edit(aisp.conn, cabin, {"linked_account_id": aisp.loan}, aisp.today)
+    assert [manual.get(aisp.conn, x)["linked_account_id"] for x in (aisp.home, cabin)] == [aisp.loan, None]
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_a_hidden_loan_of_a_disconnected_bank_is_gone_not_hidden(aisp, read_only):
+    hide_the_bank(aisp, "not shared")
+    with aisp.conn:
+        aisp.conn.execute("UPDATE items SET removed_at = ?", (T,))
+    with closing((db.connect_readonly if read_only else db.connect)(aisp.path())) as reader:
+        page = valuation.detail(reader, aisp.home, aisp.today)
+    assert (page["loan"], page["loan_hidden"], page["linked_account_id"]) == (None, False, aisp.loan)
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_counting_an_expired_loan_again_shows_its_old_balance_and_a_renewal_brings_the_equity_back(aisp, read_only):
+    manual.edit(aisp.conn, aisp.home, {"balance": 500000.37}, aisp.today)
+    before = aisp.shown()
+    assert before["equity"] == 200000.37
+    visibility.change(aisp.conn, hide=[aisp.loan])
+    aisp.deadline(EXPIRED)
+    visibility.change(aisp.conn, unhide=[aisp.loan])
+    with closing((db.connect_readonly if read_only else db.connect)(aisp.path())) as reader:
+        def page():
+            return valuation.detail(reader, aisp.home, aisp.today)
+        loan = page()["loan"]
+        assert (loan["balance"], loan["retained_booked"], loan["equity"], loan["loan_share"]) == (300000, True, None, None)
+        assert loan["booked_as_of"] == before["booked_as_of"] and page()["loan_hidden"] is False
+        aisp.renew(CURRENT, LOAN)
+        assert page()["loan"]["equity"] is None
+        assert aisp.sync()["ok"]
+        assert {**page()["loan"], "booked_as_of": None} == {**before, "booked_as_of": None}
+
+
 # --- a payment date that can't be read ----------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("due", ["2026-13-45", "soon", ""])
@@ -485,14 +582,29 @@ def test_a_missing_currency_reads_as_the_display_one_before_the_two_are_compared
     assert car_with_loan(bank, kind, loan_currency, car_currency)["loan"]["equity"] == equity
 
 
-def test_a_loan_left_out_by_the_account_policy_does_what_a_manual_loan_does(bank):
-    """The policy is about totals: the loan leaves them, its link and equity stay."""
+def test_a_loan_left_out_as_a_duplicate_keeps_its_link_and_equity(bank):
+    """Its other copy counts, so it leaves the totals. The link changes no total, so it and the equity stay."""
+    add_loan(bank)
+    add_loan(bank, "acc_copy", name="Home Mortgage copy")
+    h = home(bank, linked_account_id="acc_copy")
+    assert loan_of(bank, h)["excluded"] is False
+    visibility.save_duplicates(bank, ["acc_copy"], [{"simplefin": "acc_copy", "plaid": "acc_mtg", "picked": "plaid"}])
+    page = valuation.detail(bank, h["id"], TODAY)
+    assert (page["loan"]["equity"], page["loan"]["excluded"], page["loan_hidden"]) == (189749.45, True, False)
+    assert [x["id"] for x in portfolio.debt(bank, TODAY)["loans"]] == ["acc_mtg"]
+    assert [o["id"] for o in manual.loan_options(bank)] == ["acc_mtg", "acc_copy"]
+
+
+def test_a_hidden_synced_loan_does_what_a_hidden_manual_loan_does(bank):
+    """Hidden everywhere (#47): no equity and not offered. The link stays, so counting them again brings both back."""
     add_loan(bank, balance=5907.88, subtype="auto")
     typed = typed_loan(bank)
     cars = [car(bank, linked_loan_id=typed["id"]), car(bank, linked_account_id="acc_mtg")]
     insights.save_excluded_accounts(bank, ["acc_mtg", f"manual:{typed['id']}"])
+    assert [loan_of(bank, c) for c in cars] == [None, None]
+    assert portfolio.debt(bank, TODAY)["loans"] == [] == manual.loan_options(bank)
+    insights.save_excluded_accounts(bank, [])
     assert [loan_of(bank, c)["equity"] for c in cars] == [14092.12, 14092.12]
-    assert portfolio.debt(bank, TODAY)["loans"] == []
     assert [o["id"] for o in manual.loan_options(bank)] == [typed["id"], "acc_mtg"]
 
 
@@ -639,10 +751,14 @@ OLD_DAY = "Carried forward · observed Aug 5, 2026"
     ("gone", {"equity": None, "legend": [], "no_loan": True}, {"equity": "$200,000", "legend": ["$300,000", "$200,000"]}),
     ("current", {"equity": "$200,000", "legend": ["$300,000", "$200,000"]},
      {"equity": None, "legend": ["$300,000"], "why": "Equity shows once the balance syncs.", "carried": OLD_DAY}),
+    ("hidden", {"equity": None, "legend": [], "why": "Its loan is hidden from totals, so there is no equity to show."},
+     {"equity": None, "legend": ["$300,000"], "why": "Equity shows once the balance syncs.", "carried": OLD_DAY}),
 ])
 def test_the_numbers_audit_works_out_from_the_database_when_a_balance_is_not_current(aisp, monkeypatch, state, right, wrong):
     conn = aisp.conn
-    if state == "expired":
+    if state == "hidden":
+        visibility.change(conn, hide=[aisp.loan])
+    if state in ("expired", "hidden"):
         aisp.deadline(EXPIRED)
     elif state != "current":
         aisp.renew(*((CURRENT,) if state == "gone" else (CURRENT, LOAN)))

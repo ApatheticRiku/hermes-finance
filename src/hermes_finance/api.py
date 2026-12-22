@@ -11,11 +11,11 @@ import logging
 import math
 import sqlite3
 from datetime import date, timedelta
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 from urllib.parse import urlsplit
 
 from . import (alpaca, bills, caticons, catops, classify, config, goals, groupbudget, insights, logos, manual, mcp_state,
-               portfolio, prefs, report, reports, simplefin_sync, txmeta, valuation)
+               portfolio, prefs, report, reports, simplefin_sync, txmeta, valuation, visibility)
 from .db import account_policy_sql, now
 
 # Only these image hosts are ever handed to the browser (they're also the CSP img-src).
@@ -204,7 +204,7 @@ SORTS = {
                      f"COALESCE(v.account_mask, '') DESC, v.date DESC, {WITHIN_DAY}"),
 }
 DEFAULT_SORT = "date_desc"
-LIST_PARAMS = ("category", "group", "tag")   # may repeat: any of them matches
+LIST_PARAMS = ("category", "group", "tag", "account")   # may repeat: any of them matches
 SPLIT_SQL = "EXISTS (SELECT 1 FROM transaction_splits s WHERE s.transaction_id = v.transaction_id)"
 
 
@@ -247,6 +247,23 @@ def _amount_sql(cats: list[str], groups: list[str]) -> tuple[str, list[Any]]:
 
 
 def transactions(conn: sqlite3.Connection, params: dict[str, Any], today: date | None = None) -> dict[str, Any]:
+    """_transactions, with ?account= (an account id, may repeat; visibility.filter_accounts). A hidden account's
+    transactions are here only when it is one of them, and `hidden_accounts` then names it: they're in no total."""
+    ids = list_param(params.get("account"), "account")
+    if not ids:
+        return _transactions(conn, params, today)
+    known = {a["id"]: a for a in visibility.filter_accounts(conn)}
+    unknown = next((x for x in ids if x not in known), None)
+    if unknown is not None:
+        raise ApiError("that account isn't connected any more, or has no transactions", field="account")
+    with visibility.picked(conn, ids):
+        page = _transactions(conn, params, today, ids)
+    page["hidden_accounts"] = [known[x] for x in ids if known[x]["state"] == "hidden"]
+    return page
+
+
+def _transactions(conn: sqlite3.Connection, params: dict[str, Any], today: date | None = None,
+                  accounts: Sequence[str] = ()) -> dict[str, Any]:
     """The Transactions page: ?month, q, bank, kind, ?source= (one Cash flow income source), and (polish P1) any of the
     picked categories (?category=, may repeat), groups (?group=) or ?uncategorized=1, any of the picked tags (?tag=),
     and ?sort= (SORTS). Every filter narrows; the counts, the total and `sum` follow all of them. `days`: each date on
@@ -286,9 +303,13 @@ def transactions(conn: sqlite3.Connection, params: dict[str, Any], today: date |
             raise ApiError(str(e)) from None
         where.append(f"{sql} AND {insights.currency_is_sql(insights._display(conn), 'v.iso_currency')}")   # the report reads the display currency only
         args += sargs
-    cats, groups, tags = (list_param(params.get(k), k) for k in LIST_PARAMS)
+    cats, groups, tags = (list_param(params.get(k), k) for k in ("category", "group", "tag"))
     picked = category_filter(cats, groups, params.get("uncategorized") in ("1", "true"))
     tagged = (txmeta.any_tag_sql(len(tags)), tags) if tags else None   # TASK-19: one tag; P1: any of several
+    others = where + [p[0] for p in (picked, tagged) if p], args + [a for p in (picked, tagged) if p for a in p[1]]
+    if accounts:
+        where = where + [f"v.account_id IN ({', '.join('?' * len(accounts))})"]
+        args = [*args, *accounts]
     full_where = where + [p[0] for p in (picked, tagged) if p]
     full_args = args + [a for p in (picked, tagged) if p for a in p[1]]
     page = transaction_page(conn, full_where, full_args, kind, limit, offset, sort)
@@ -300,8 +321,19 @@ def transactions(conn: sqlite3.Connection, params: dict[str, Any], today: date |
     page.update(period=period.json(), coverage_month=transaction_coverage(conn))
     if params.get("facets") in ("1", "true"):
         page["facets"] = facets(conn, kind, (where + ([tagged[0]] if tagged else []), args + (tagged[1] if tagged else [])),
-                                (where + ([picked[0]] if picked else []), args + (picked[1] if picked else [])))
+                                (where + ([picked[0]] if picked else []), args + (picked[1] if picked else [])), accounts)
+        page["facets"]["accounts"] = account_facet(conn, kind, *others)
     return page
+
+
+def account_facet(conn: sqlite3.Connection, kind: str, where: list[str], args: list[Any]) -> list[dict[str, Any]]:
+    """The filter drawer's Account list: each account with how many transactions it has for every other filter. A hidden
+    account's own count is only ever on its own row."""
+    accounts = visibility.filter_accounts(conn)
+    with visibility.picked(conn, [a["id"] for a in accounts if a["state"] == "hidden"]):
+        counts = dict(conn.execute(f"SELECT v.account_id, COUNT(*) FROM v_transactions v WHERE {' AND '.join(where) or '1 = 1'} "
+                                   f"AND {KINDS[kind]} GROUP BY v.account_id", args).fetchall())
+    return [{**a, "count": counts.get(a["id"], 0)} for a in accounts]
 
 
 def transaction_coverage(conn: sqlite3.Connection) -> str | None:
@@ -312,7 +344,7 @@ def transaction_coverage(conn: sqlite3.Connection) -> str | None:
     """
     return conn.execute(f"SELECT MAX(first_month) FROM (SELECT MIN(substr(t.date, 1, 7)) AS first_month "
                         f"FROM items i JOIN transactions t ON t.item_id = i.item_id AND t.removed = 0 "
-                        f"WHERE i.removed_at IS NULL AND {account_policy_sql('t')} GROUP BY i.item_id)").fetchone()[0]
+                        f"WHERE i.removed_at IS NULL AND {account_policy_sql('t', section='transactions')} GROUP BY i.item_id)").fetchone()[0]
 
 
 def _totals(conn: sqlite3.Connection, where: list[str], args: list[Any], kind: str, amount: tuple[str, list[Any]],
@@ -363,12 +395,12 @@ def _totals(conn: sqlite3.Connection, where: list[str], args: list[Any], kind: s
 
 
 def facets(conn: sqlite3.Connection, kind: str, for_categories: tuple[list[str], list[Any]],
-           for_tags: tuple[list[str], list[Any]]) -> dict[str, Any]:
+           for_tags: tuple[list[str], list[Any]], accounts: Sequence[str] = ()) -> dict[str, Any]:
     """polish P1: the filter drawer's counts, each for the kind shown and every other filter (`for_categories`: all but
     the category picks; `for_tags`: all but the tag picks). categories {name: n} and groups {name: n}: the transactions
     each would match (a split one counts once in each category its lines are in, and once in a group), so with no other
     filter a spending category's count is Where it went's; uncategorized: n; tags [{name, count}]: every tag in use,
-    most used first."""
+    most used first, the picked `accounts`' own included when one of them is hidden."""
     def base(w: list[str]) -> str:
         return f"{' AND '.join(w) or '1 = 1'} AND {KINDS[kind]}"
     lines = ("FROM v_transactions v LEFT JOIN transaction_splits s ON s.transaction_id = v.transaction_id "
@@ -381,10 +413,13 @@ def facets(conn: sqlite3.Connection, kind: str, for_categories: tuple[list[str],
     w, a = for_tags
     tagged = dict(conn.execute(f"SELECT tt.tag_id, COUNT(DISTINCT v.transaction_id) FROM v_transactions v JOIN transaction_tags tt "
                                f"ON tt.transaction_id = v.transaction_id WHERE {base(w)} GROUP BY tt.tag_id", a).fetchall())
+    policy = account_policy_sql("t", section="transactions")
+    if accounts:
+        policy = f"({policy} OR t.account_id IN ({', '.join('?' * len(accounts))}))"
     tags = [{"name": r["name"], "count": tagged.get(r["id"], 0)} for r in conn.execute(
         f"SELECT tg.id, tg.name, COUNT(t.transaction_id) AS n FROM tags tg JOIN transaction_tags tt ON tt.tag_id = tg.id "
-        f"JOIN transactions t ON t.transaction_id = tt.transaction_id AND t.removed = 0 AND {account_policy_sql('t')} "
-        f"GROUP BY tg.id ORDER BY n DESC, tg.name COLLATE NOCASE")]
+        f"JOIN transactions t ON t.transaction_id = tt.transaction_id AND t.removed = 0 AND {policy} "
+        f"GROUP BY tg.id ORDER BY n DESC, tg.name COLLATE NOCASE", list(accounts))]
     return {"categories": cats, "groups": groups, "uncategorized": uncategorized, "tags": tags}
 
 
@@ -491,7 +526,7 @@ def cards_due(conn: sqlite3.Connection, today: date, days: int = insights.DUE_SO
                    FROM liabilities l JOIN accounts a ON a.account_id = l.account_id
                    JOIN items i ON i.item_id = a.item_id
                    WHERE i.removed_at IS NULL AND l.kind = 'credit' AND l.minimum_payment_amount > 0
-                     AND l.next_payment_due_date BETWEEN ? AND ? AND {account_policy_sql("a")}
+                     AND l.next_payment_due_date BETWEEN ? AND ? AND {account_policy_sql("a", section="investments")}
                    ORDER BY l.next_payment_due_date""",
                 (today.isoformat(), end))]
 
@@ -640,7 +675,7 @@ def sparks(conn: sqlite3.Connection, today: date, days: int = 60) -> dict[str, l
     out: dict[str, list[float]] = {}
     for r in conn.execute(
             f"""SELECT s.account_id, s.current FROM balance_snapshots s JOIN accounts a ON a.account_id = s.account_id
-                WHERE s.date >= ? AND s.current IS NOT NULL AND {account_policy_sql("a")}
+                WHERE s.date >= ? AND s.current IS NOT NULL AND {account_policy_sql("a", section="networth")}
                 ORDER BY s.date""", (since,)):
         out.setdefault(r["account_id"], []).append(r["current"])
     return out
@@ -952,16 +987,16 @@ def set_transaction_category(conn: sqlite3.Connection, data: dict[str, Any]) -> 
     if not isinstance(make_rule, bool):
         raise ApiError("make_rule must be true or false")
     try:
+        txmeta._transaction(conn, tid)   # one the dashboard can show, a hidden account's included: checked before saving
         classify.set_category(conn, tid, category.strip(), source="user")
         changed, rule_id = 1, None
         if make_rule:
             saved = classify.rule_from_transaction(conn, tid, category.strip(), "user")
             rule_id = saved.id
             changed += saved.refiled + classify.apply(conn)["rule"]
-    except classify.ClassifyError as e:
+        row = txmeta._transaction(conn, tid)
+    except (classify.ClassifyError, txmeta.TxMetaError) as e:
         raise ApiError(str(e), 404 if str(e).startswith("unknown transaction") else 400) from None
-    row = conn.execute("SELECT category, category_source FROM v_transactions WHERE transaction_id = ?",
-                       (tid,)).fetchone()
     rule = conn.execute("SELECT match_field, pattern FROM rules WHERE id = ?", (rule_id,)).fetchone() if rule_id else None
     return {"transaction_id": tid, "category": row["category"], "category_source": row["category_source"],
             "changed": changed, "rule_id": rule_id,

@@ -1,7 +1,10 @@
 """The Ask panel's server side (TASK-23): a chat about the owner's own money, with the app owning the tool loop.
 
     GET  /api/chat              the brain (mode, the header chip's label), whether Ask is on, this month's AI spend
-    POST /api/chat              {messages: [{role: user|assistant, content}]}: one turn -> {reply, sources, cards, stats}
+    POST /api/chat              {messages: [{role: user|assistant, content, seen?}]}: one turn -> {reply, sources, cards,
+                                stats, seen?, fresh?}. `seen`: while an account is hidden, the mark for which ones
+                                (visibility.stamp); the page sends it back with that question and answer. `fresh`: true
+                                when an earlier answer was left out
     GET  /api/chat/cards?ids=   the approval cards' current state (one decided in Settings shows its final state)
     POST /api/chat/decide       {id, approve}: Approve / Deny on a card
 
@@ -108,7 +111,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from urllib.parse import urlsplit
 
-from . import access, aisession, api, bridge, clibrain, config, mcp_state, prefs, redact, secretstore, tooldefs, usage
+from . import access, aisession, api, bridge, clibrain, config, mcp_state, prefs, redact, secretstore, tooldefs, usage, visibility
 from .money import money
 
 log = logging.getLogger(__name__)
@@ -136,7 +139,8 @@ PRESET_NAMES = {"openrouter": "OpenRouter", "openai": "OpenAI", "local": "Local"
 TOOL_TITLES = {"finance_set_cap": "Set a budget cap", "finance_set_category": "File a transaction",
                "finance_add_rule": "Add a rule", "finance_track_bill": "Track a bill", "finance_sync": "Ask banks for fresh data",
                "finance_create_category": "Add a category", "finance_update_category": "Change a category",
-               "finance_delete_category": "Delete a category"}
+               "finance_delete_category": "Delete a category",
+               "finance_set_account_visibility": "Change which accounts count"}
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 LATE = "Ask took too long to answer (over a minute). Try again."
 # what _lookup's child process runs: getaddrinfo's answer for argv[1]:argv[2] as JSON, [family, type, proto, address] each
@@ -502,6 +506,8 @@ def _title(action: dict[str, Any]) -> str:
         return f"Change {a['name']}?"
     if tool == "finance_delete_category":
         return f"Move {a['name']} into {a['move_to']} and delete it?"
+    if tool == "finance_set_account_visibility":
+        return f"Hide {a['account']} from every total?" if a["action"] == "hide" else f"Count {a['account']} again?"
     if tool == "finance_sync":   # (a plain sync is a card only in a Hermes turn: bridge.sync_summary)
         return "Ask your banks for fresh data?" if a.get("refresh") else "Sync your banks now?"
     return TOOL_TITLES.get(tool, tool)
@@ -540,6 +546,8 @@ def _result_line(action: dict[str, Any]) -> str | None:
         return f"Saved: {r.get('name', a['name'])} updated"
     if tool == "finance_delete_category":
         return f"Saved: moved its rows to {r.get('name', a['move_to'])} and deleted {r.get('deleted', a['name'])}"
+    if tool == "finance_set_account_visibility":
+        return f"Saved: {a['account']} " + ("left every total" if a["action"] == "hide" else "counts again")
     return "Saved"
 
 
@@ -563,24 +571,29 @@ def _record(path: Path, name: str, checked: dict[str, Any], summary: str, turn_i
 
 # --- one turn --------------------------------------------------------------------------------------------------------
 
-def _history(data: Any) -> list[dict[str, str]]:
+def _history(data: Any, seen: str = "") -> tuple[list[dict[str, str]], bool]:
+    """(the chat to send, the question last; whether an earlier answer was left out). While an account is hidden (`seen`,
+    visibility.stamp), only what was said with exactly these accounts hidden is sent again: an older answer can name a
+    hidden account or its balance, whoever hid it and wherever (this page, another device, the command line)."""
     msgs = data.get("messages") if isinstance(data, dict) else None
     if not isinstance(msgs, list) or not msgs:
         raise api.ApiError("messages must be a list of {role, content}", field="messages")
     if len(msgs) > MAX_MESSAGES:
         msgs = msgs[-MAX_MESSAGES:]
-    out = []
-    for m in msgs:
+    out, dropped = [], False
+    for i, m in enumerate(msgs):
         if not isinstance(m, dict) or m.get("role") not in ("user", "assistant") or not isinstance(m.get("content"), str):
             raise api.ApiError("each message is {role: user or assistant, content: text}", field="messages")
         text = m["content"].strip()
         if len(text) > MAX_CONTENT:
             raise api.ApiError(f"a message is at most {MAX_CONTENT} characters", field="messages")
-        if text:
+        if text and seen and i < len(msgs) - 1 and m.get("seen") != seen:
+            dropped = dropped or m["role"] == "assistant"
+        elif text:
             out.append({"role": m["role"], "content": text})
     if not out or out[-1]["role"] != "user":
         raise api.ApiError("the last message must be the question", field="messages")
-    return out
+    return out, dropped
 
 
 def _system(today: date, mode: str) -> str:
@@ -593,7 +606,7 @@ def _system(today: date, mode: str) -> str:
                        "helps.\n\n" + bridge.contract())
     return base + (" Use the finance_* tools to look things up before answering. A write tool (finance_set_cap, "
                    "finance_set_category, finance_add_rule, finance_track_bill, finance_create_category, "
-                   "finance_update_category, finance_delete_category) changes nothing when you call it: the owner "
+                   "finance_update_category, finance_delete_category, finance_set_account_visibility) changes nothing when you call it: the owner "
                    "sees an approval card and decides. Suggest at most one change per answer, only when it clearly helps, "
                    "and never say a change was made.")
 
@@ -877,18 +890,24 @@ def turn(app, conn, data: Any, owner: str | None = None) -> dict[str, Any]:
     b = brain(conn)
     if b["mode"] == "off":
         raise ChatError("Ask is off (Settings \u2192 AI provider).", 404)
-    history = _history(data)
+    seen = visibility.stamp(conn)
+    history, fresh = _history(data, seen)
     slots = _turn_slot(app)
     if not slots.acquire(blocking=False):
         raise ChatError("Ask is already handling as many questions as it can. Try again in a moment.", 429)
     try:
         path, today = app.db_path, app.today()
         deadline = time.monotonic() + TIMEOUT
-        if b["mode"] == "hermes":
-            return _hermes_turn(conn, b, history, path, today, deadline, owner)
-        if b["mode"] == "cli":
-            return _cli_turn(conn, b, history, path, today, deadline, owner)
-        return _api_turn(conn, b, history, path, today, deadline, owner)
+        run = {"hermes": _hermes_turn, "cli": _cli_turn}.get(b["mode"], _api_turn)
+        out = run(conn, b, history, path, today, deadline, owner)
+        if fresh:
+            out["fresh"] = True
+        try:
+            if seen and visibility.stamp(conn) == seen:   # (hidden or counted while it was answered: no mark)
+                out["seen"] = seen
+        except sqlite3.Error:   # the answer (and its cards) are out already: never lose them over the mark
+            log.warning("couldn't read the hidden accounts after an answer")
+        return out
     finally:
         slots.release()
 

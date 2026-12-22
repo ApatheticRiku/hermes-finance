@@ -26,12 +26,13 @@ The app page (`web.render_page`):
 16. `reports.css`
 17. `forecasthover.css`
 18. `pdfimport.css`
-19. `budgets.css`
-20. `settings.css`
-21. `light.css`
-22. `tap.css`
+19. `accounttotals.css`
+20. `budgets.css`
+21. `settings.css`
+22. `light.css`
+23. `tap.css`
 
-Sheets 2 to 19 are the feature sheets, in `web.FEATURE_FILES` order. Each entry there also loads its `.js`, so a
+Sheets 2 to 20 are the feature sheets, in `web.FEATURE_FILES` order. Each entry there also loads its `.js`, so a
 feature sheet always comes with a script of the same name.
 
 The sign-in and first-run page: `app.css`, `settings.css`, `light.css`, `tap.css` (`web.render_login_page`; no feature sheet).

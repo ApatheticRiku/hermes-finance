@@ -203,7 +203,7 @@ type: on a credit card, a purchase is positive and a card payment is negative. I
 | `asset_images` | v9, the car / property pictures, PK `key` (`vehicle:<year>\|<make>\|<model>`, shared by every account with that car; `property:<address>`): `kind`, `status` (`ready` / `none`: nothing usable, tried again after 30 days / `error`: tried again the next day), `source` (`commons` / `redfin` / `osm`), `file` (in `data/images/`), `cutout` (background removed), `width`, `height`, `credit` / `credit_url` / `artist` / `license` (shown under it), `lat` / `lng` / `pin_x` / `pin_y` (a map: the home and where it is on the tile), `note`, `fetched_at`. |
 | `manual_balance_history` | `(manual_account_id, date, balance)`, PK both: the entered balance on its `balance_as_of`, plus a loan's balance after each applied payment. Net worth history reads these. |
 | `loan_payments` | A bank transaction applied to a manual loan or credit card, PK `transaction_id` (one account, once): `loan_id` (the manual account), `amount`, `interest`, `principal` (a card payment is all principal), `applied_at`, `source` (`auto` / `ai` / `user`). |
-| `settings` | Dashboard preferences every device shares, PK `key`, `value` (JSON), `updated_at`. `chart_excluded_categories`: the categories hidden from the Overview's "Where it went" chart. `networth_excluded`: the accounts Custom net worth leaves out. `excluded_accounts`: the account policy, the accounts every read leaves out (spending, budgets, cash flow, transactions, holdings, net worth); separate from Custom's selection. |
+| `settings` | Dashboard preferences every device shares, PK `key`, `value` (JSON), `updated_at`. `chart_excluded_categories`: the categories hidden from the Overview's "Where it went" chart. `networth_excluded`: the accounts Custom net worth leaves out. `excluded_accounts`: the account policy, the accounts every read leaves out (spending, budgets, cash flow, transactions, holdings, net worth); separate from Custom's selection. It is `hidden_accounts` (the ones you hid) and `duplicate_accounts` (SimpleFIN copies that don't count) together, always written with them. |
 | `holding_snapshots` | `(date, account_id, security_id, ticker, quantity, price, value)`, PK `(account_id, security_id, date)`: one row per security per day, written after a sync whose holdings call succeeded. The portfolio chart comes only from these (never back-filled). |
 | `institutions` | Bank logo cache, PK `institution_id`: `name`, `logo_png` (the checked image bytes: PNG, or the site's JPEG/GIF/WebP/ICO), `logo_source` (`plaid` / `site` / `none`), `primary_color`, `url`, `fetched_at`. |
 | `security_logos` | Holding logo cache, PK `ticker`: `png` (NULL on a miss), `source` (`fmp` / `none`), `fetched_at`. A miss is retried after 30 days. |
@@ -504,8 +504,13 @@ Loans keep their panel. The data is `GET /api/manual/<id>/detail`:
   the loan (it was left out when the consent was renewed) or the account goes away, no equity shows, the picker doesn't
   offer the loan, and the link works again when the same account comes back (a new connection to the bank
   can give it a new id: then pick it again). Nothing is converted: a loan in another currency than the car or
-  home shows its balance but no equity. A loan the account policy leaves out still gives equity. Both kinds of loan do
-  the same.
+  home shows its balance but no equity.
+
+  A loan you hide from every total (Settings, Accounts in totals, or `finance accounts hide`), manual or synced, gives no
+  equity. The page says its loan is hidden and nothing else about it, also when the bank consent has expired or the bank
+  stopped sharing the loan. The picker and `finance manual list` don't offer it, but a link it already has stays, as "A
+  hidden account". Count the loan again and the equity is back, once its balance is current. A synced loan left out only
+  as a SimpleFIN duplicate still gives equity.
 - **Value history**: the Carfax / Redfin checks (never the retired providers' rows).
 - A car's **specs** (NHTSA + Carfax: one engine row, Carfax's body style, fuel, drive, …) and **safety & driver
   assist** (only what NHTSA's decode of the VIN lists).
@@ -643,7 +648,22 @@ day) next to `assets` / `debts` / `net`; with the flag, the top `assets` / `debt
 worth the way I count it" is one call, and so is changing what counts:
 `networth-custom --exclude <nw_id>...` / `--include <nw_id>...` / `--reset` (everything counts) /
 `--preset cash-and-debts` (cash minus every debt) / `--list`.
-The **account policy** is separate from Custom: `finance account-policy --exclude <id>...` / `--include <id>...` /
+**Hide an account everywhere** with `finance accounts hide ACCOUNT` (its last digits, name or id), and count it again
+with `finance accounts unhide ACCOUNT`. `finance accounts visibility` lists every account as counted, hidden everywhere,
+or a duplicate copy. In the dashboard this is **Settings → Accounts in totals**. A hidden account leaves every total,
+report and agent answer. It keeps syncing and nothing is deleted. Its transactions show only when you pick it by name
+in the Account filter on Transactions.
+
+Ask also stops using what it said earlier in the same chat, because those answers can name the account; a line in the
+chat shows where it started fresh. An agent outside the app (Hermes, or an MCP client) keeps its own chat history, so
+start a new chat there after you hide an account.
+
+Your hidden accounts (`hidden_accounts`) and SimpleFIN's duplicate copies (`duplicate_accounts`) are two lists, and an
+account counts only when it's in neither. Answering a duplicate question changes only the duplicates; hiding and
+unhiding change only yours. Both copies of a pair are one real account, so hiding the copy that counts leaves the
+other out too. `excluded_accounts`, below, is the two lists together.
+
+The **account policy** is the same setting by id, for scripts. It is separate from Custom: `finance account-policy --exclude <id>...` / `--include <id>...` /
 `--import FILE` / `--clear` / `--list` (or `POST /api/settings {excluded_accounts}`) leaves accounts out of **every**
 read: spending, budgets, pace, alerts, cash flow, recurring detection, the Transactions page and exports, holdings,
 the portfolio chart, debt and both the All and Custom net worth. It is one denylist (`excluded_accounts`) and stays
@@ -728,7 +748,10 @@ the commands' flags (`month`, `since`, `until`, `category`, `merchant`, `account
 category tools `finance_create_category`, `finance_update_category` and `finance_delete_category` (`id`, `name`,
 `icon`, `group`, `hidden`). `finance_sync`
 (`refresh`) syncs now and says what changed, with `data_age` (also in `finance_status`): no approval,
-except `refresh=true` on a paid Plaid plan (Plaid bills each refresh). 23 tools. One
+except `refresh=true` on a paid Plaid plan (Plaid bills each refresh). `finance_account_visibility`
+(`finance accounts`) names the accounts that count and only says how many are hidden, and
+`finance_set_account_visibility` (`action` hide / count, `account`) changes one after you approve. A hidden account is in
+no tool's answer, even when asked for by name. 25 tools. One
 definition each, in `src/hermes_finance/tooldefs.py`, shared by:
 
 - **The Hermes plugin** (`hermes_plugin/`, a standalone plugin directory): the reads open the database read-only; each
@@ -794,7 +817,8 @@ rings, bars, sparklines and category badges, no glows and no motion (charts draw
   the header says "2 hidden · Show all"; "Hide fixed bills" hides `insights.FIXED_CATEGORIES`. The choice is
   saved on the server (`chart_excluded_categories`), so phone and desktop agree; no total, budget, alert or read
   command uses it. A doughnut with one slice is a full ring (no separator notch).
-- **Transactions**: search, filter chips, bank filter, per-row category select. Changing a category saves it
+- **Transactions**: search, filter chips, bank and account filters (a hidden account's payments show only when you pick
+  it there), per-row category select. Changing a category saves it
   (`source=user`) and offers "Always file <merchant> here", which adds an exact user rule and re-files the
   merchant's other rows (AI guesses included, user decisions never).
 - **Budgets**: a card per capped category with a 6-month mini chart and a summary of your caps (budgeted,
@@ -879,11 +903,12 @@ All behind the same Host/Origin/identity gate as the page. GETs take `?month=YYY
 | endpoint | returns |
 |---|---|
 | `GET /api/overview` | month summary, pace, budgets (net `left`, `total_due`, `bills_due`, `under` / `under_count`, `over_amount`), category spend (each with `due`, `bills_due`, `left`), alerts, bills, upcoming, cash flow, net worth headline (with manual accounts, and its `custom` block), investments / debt tiles, cards due soon, 6-month category history, recent, last sync, `chart` (the hidden categories and the fixed-bill list) |
-| `GET /api/transactions?month=&q=&category=&bank=&kind=&limit=&offset=` | `{total, counts, rows}`; rows carry `logo_url` / `icon_url` (allowed hosts only), the initials `seed`, `review`, `ai_flagged`, the AI's `ai_note` and the bank's `institution_id` |
+| `GET /api/transactions?month=&q=&category=&bank=&account=&kind=&limit=&offset=` | `{total, counts, rows}` (`account`: an id, may repeat; a hidden account's rows come only when it is asked for, and `hidden_accounts` names it); rows carry `logo_url` / `icon_url` (allowed hosts only), the initials `seed`, `review`, `ai_flagged`, the AI's `ai_note` and the bank's `institution_id` |
 | `GET /api/budgets` | category spend (each with `suggested`: the editor's suggestion, capped or not, null when there's no usable one), budgets, suggested caps for uncapped categories only (the visible list), `suggestion_hero` (true only with no cap at all), 6-month history per category with coverage |
 | `GET /api/recurring` | recurring items and monthly totals per kind |
 | `GET /api/accounts` | Items (no tokens) with accounts, slots used, net worth (Plaid + manual, groups each with its `custom` part, `custom` = the Custom net worth with the accounts it leaves out, history with `custom_assets` / `custom_debts` / `custom_net` per point), manual accounts, `loan_options` (the loans a car or home can be linked to, manual then synced: `id`, `name`, `institution`, `mask`, `balance`, `currency`, `synced`), 60-day sparklines from snapshots, connected institution ids, and `institutions` (per cached bank: `logo` yes/no with its version `v`, and `color`) |
 | `GET /api/manual[?archived=1]`, `GET /api/manual/match[?pattern=&kind=loan\|credit_card&id=]` | manual accounts + totals; the loan and card forms' match preview, with `preview`: the 90-day dry run under match-payments' guards `{days, since, count, total, paired, paired_total, waiting, elsewhere}` (without a pattern: names to offer; for cards only unpaired card payments no pattern claims) |
+| `GET /api/accounts/visibility`, `POST /api/accounts/visibility` | every account with its `state` (`counted` / `hidden` / `duplicate`) and the counts; `{id, state: hidden \| counted}` changes one account → the same answer plus `changed` |
 | `GET /api/settings`, `POST /api/settings` | `{chart_excluded_categories, fixed_categories, networth_excluded, excluded_accounts}`; POST any one or more of `{chart_excluded_categories: [names]}` (spending categories, case-insensitive, saved once each; only the "Where it went" chart reads it), `{networth_excluded: [ids]}` (the accounts Custom leaves out: Plaid `account_id`s or `manual:<id>`, once each; an id that isn't a current account is dropped and the answer says so in `note` / `dropped`; not a list: 400) and `{excluded_accounts: [ids]}` (the account policy: every read leaves them out; an id that isn't a current account is kept and reported in `unresolved`; not a list of non-empty strings: 400). Same Host/Origin/JSON gate as every write |
 | `GET /api/investments` | total, accounts (Plaid + manual; each with `residual`: its balance minus its holdings + cash), holdings, allocation by holding (the residual as a last row with `residual: true`, from a cent) / account type, breakdown, history and change chips (null without enough real snapshots) |
 | `GET /api/debt` | total owed, cards (utilization, APR, minimum, due date), loans (APR, payment, remaining, payoff, payments left, matched payments, balance history), groups, upcoming payments, stats |

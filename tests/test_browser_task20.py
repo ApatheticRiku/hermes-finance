@@ -84,7 +84,8 @@ def test_every_extension_runs_once(browser, features):
     # + forecasthover, the Forecast chart's card for the day under the pointer
     # + (0.5) pdfimport, the PDF statement screens
     # + Enable Banking, the read-only AIS connection row
-    assert browser.js("window.HF_EXT.length") == 22
+    # + accounttotals (#47), which accounts count
+    assert browser.js("window.HF_EXT.length") == 23
     assert browser.problems() == []
 
 
