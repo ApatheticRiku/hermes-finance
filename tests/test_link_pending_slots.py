@@ -120,20 +120,21 @@ def test_a_confirmation_counts_the_item_not_the_question(conn, client, fake):
 
 def test_one_account_without_a_mask_keeps_the_item_pending(conn, client, fake):
     """Minor 3: a mask-less provider account could be the one an existing login already has. No comparison can rule
-    that out, so the Item is stored but stays out of totals (never activated on partial evidence)."""
+    that out, so the Item is stored but stays out of totals until the owner answers (issue #66: it asks now)."""
     fake.on(EXCHANGE, {"access_token": TOKEN_NEW, "item_id": "item_b"})
     fake.on("/accounts/get", {"accounts": [account(account_id="acc_b", name="Savings", mask="9999", subtype="savings"),
                                            account(account_id="acc_c", name="Brokerage", mask=None, type_="investment",
                                                    subtype="brokerage")]})
     seed_login(conn)
     status, out = post(make_app(client), "/api/exchange", payload(accounts=(("9999", "Savings", "savings"),)))
-    assert status == 202 and out["pending"] is True and out["item_id"] == "item_b"
+    assert status == 409 and out["code"] == "possible_same_login" and out["pending_item_id"] == "item_b"
     assert item_row(conn, "item_b")["status"] == "pending_verification"
     assert db.blocked_duplicates(conn) == 0
-    # Check again cannot activate it either: the evidence still cannot exclude an overlap
+    # Check again cannot activate it unanswered either: the evidence still cannot exclude an overlap
     status, body = post(make_app(client), "/api/exchange/verify", {"item_id": "item_b"})
-    assert status == 409 and body["code"] == "verification_pending"
+    assert status == 409 and body["code"] == "possible_same_login"
     assert item_row(conn, "item_b")["status"] == "pending_verification"
+    assert "/transactions/sync" not in fake.paths()
     assert insights.net_worth(conn, history=False)["assets"] == pytest.approx(1000.0)
 
 
@@ -469,8 +470,7 @@ def test_cancel_with_no_live_question_strips_the_token(conn, client, fake):
     """The item-only decline the Accounts Cancel uses: a pending Item whose evidence was incomplete has no question
     row at all, and Cancel still works, keeping the row and its slot."""
     fake.on(EXCHANGE, {"access_token": TOKEN_NEW, "item_id": "item_b"})
-    fake.on("/accounts/get", {"accounts": [account(account_id="acc_b", name="Brokerage", mask=None, type_="investment",
-                                                  subtype="brokerage")]})
+    fake.on("/accounts/get", {"accounts": []})               # Plaid lists no accounts yet: nothing to ask about
     seed_login(conn)
     status, out = post(make_app(client), "/api/exchange", payload(accounts=(("9999", "Savings", "savings"),)))
     assert status == 202 and out["pending"] is True and out["item_id"] == "item_b"

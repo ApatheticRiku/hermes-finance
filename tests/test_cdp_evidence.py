@@ -136,9 +136,9 @@ def test_a_navigation_that_never_commits_reports_the_old_document(site, monkeypa
     """Nothing commits. Page.navigate hands back no loaderId, so the evidence says nav=(none) -- and Page.getFrameTree
     still names the frame's own loaderId: the old document's, whose href stays too. (It is answered by the renderer,
     so `frame ?` means its main thread didn't answer -- and the page's own fields are then "?" too.)"""
-    monkeypatch.setattr(cdp, "NAV_TIMEOUT", 1.5)
     with Chrome() as b:
         b.goto(f"{site}/ok.html", ready=False)
+        monkeypatch.setattr(cdp, "NAV_TIMEOUT", 1.5)   # (for the goto that must fail, not the one that must load)
         assert b.js("location.href", time.monotonic() + 5) == f"{site}/ok.html"
         # (the wait's page-side timer 100 ms late: its answer is still unanswered when the deadline passes, not half-read,
         # and the evidence's next call skips the late one)
@@ -234,10 +234,11 @@ def test_every_chrome_this_process_started_is_listed_with_its_devtools_seconds(s
     logs = tmp_path / "logs"
     monkeypatch.setenv(cdp.LOG_ENV, str(logs))
     monkeypatch.setattr(cdp, "_STARTED", [])
-    monkeypatch.setattr(cdp, "NAV_TIMEOUT", 1.5)
     with Chrome() as first:
         first.goto(f"{site}/ok.html", ready=False)
         first_name = Path(first.profile).name
+    # (from here on: it's for the goto that must fail. The first one must load, and Nightly 49700579914's didn't in 1.5 s)
+    monkeypatch.setattr(cdp, "NAV_TIMEOUT", 1.5)
     with Chrome() as second:
         second_name, old_log = Path(second.profile).name, second.log
         without_loader(second)

@@ -515,18 +515,37 @@ def test_a_card_then_an_answer_trickling_in_ends_at_the_deadline_and_withdraws_t
     assert (first, second) == ("ok", "timeout") and note.endswith(f"out={chat.MAX_OUTPUT_TOKENS} estimated")
 
 
-# The deadline of a held turn with a tool step before its last request (t_37bf3e0b): that step's child process
-# (chat._isolated, a fresh `python -I`) took 0.56-1.79 s on this Mac starved like a CI runner (taskpolicy -b, 4 CPU hogs,
-# 3 Chromes), and the second request came at up to 1.85 s; with 2 s, a turn past it ended LATE before that request and
-# the helper's wait for it failed (wait_requests(2, 20): False). The turns with no step before it keep their 2 s.
-HELD_TIMEOUT = 6.0
+# What's left of a held turn's deadline once its last request is out, when a tool step comes before that request. The step
+# is a child process (chat._isolated, a fresh `python -I`): on a loaded runner it outlasted a deadline of 2 s
+# (t_37bf3e0b), then one of 6 s (Nightly 49856497950), and the turn ended LATE before the request these tests hold. So the
+# deadline doesn't race the step any more: the turn has its real TIMEOUT, and TurnClock takes the rest of it away once the
+# request has come. The turns with no step before it keep their 2 s.
+HELD_LEFT = 4.0
 
 
-def held_past_the_deadline(app, gated, script: list[dict], hold: threading.Event) -> Asking:
+class TurnClock:
+    """chat's view of time, which a test can move on: the real clock plus every jump so far."""
+
+    sleep = staticmethod(time.sleep)
+
+    def __init__(self):
+        self.ahead = 0.0
+
+    def monotonic(self) -> float:
+        return time.monotonic() + self.ahead
+
+    def jump_to(self, when: float) -> None:
+        self.ahead += max(0.0, when - self.monotonic())
+
+
+def held_past_the_deadline(app, gated, script: list[dict], hold: threading.Event, clock: TurnClock | None = None) -> Asking:
     """Run a turn whose last request is answered at once but whose next write waits on another writer until 0.5 s past
-    the turn's deadline (chat.TIMEOUT from now); the finished Asking. (The script's length is taken before the turn
-    starts: GatedLLM pops its steps from this same list, so counted later it's what's left; Nightly 40433230579.)"""
-    start, last = time.monotonic(), len(script)
+    the turn's deadline (chat.TIMEOUT from now); the finished Asking. With `clock` (chat's own by then), HELD_LEFT of that
+    deadline is left once the last request is out, however long the steps before it took. (The script's length is taken
+    before the turn starts: GatedLLM pops its steps from this same list, so counted later it's what's left; Nightly
+    40433230579.)"""
+    now = clock.monotonic if clock else time.monotonic
+    start, last = now(), len(script)
     gated.script = script
     t = Asking(app, "Shopping?")
     t.start()
@@ -535,8 +554,10 @@ def held_past_the_deadline(app, gated, script: list[dict], hold: threading.Event
         assert gated.wait_requests(last, 20), (f"the turn's request {last} never came ({len(gated.requests)} did); the turn "
                                                f"{'is still running' if t.is_alive() else f'ended: {t.result}'}")
         holder.execute("BEGIN IMMEDIATE")
+        if clock:
+            clock.jump_to(start + chat.TIMEOUT - HELD_LEFT)
         hold.set()
-        time.sleep(max(0.0, start + chat.TIMEOUT + 0.5 - time.monotonic()))
+        time.sleep(max(0.0, start + chat.TIMEOUT + 0.5 - now()))
     finally:
         hold.set()
         holder.rollback()
@@ -548,11 +569,12 @@ def held_past_the_deadline(app, gated, script: list[dict], hold: threading.Event
 def test_an_answer_in_time_whose_publish_would_come_after_the_deadline_publishes_nothing(app, gated, monkeypatch):
     """Deadline exhausted before the publish: the answer comes at once, but another writer holds the database until
     past the deadline, so the turn only gets to its publish late. It publishes nothing: 504, the card withdrawn."""
-    monkeypatch.setattr(chat, "TIMEOUT", HELD_TIMEOUT)
+    clock = TurnClock()
+    monkeypatch.setattr(chat, "time", clock)
     hold = threading.Event()
     t = held_past_the_deadline(app, gated, [
         {"message": call_msg("finance_set_cap", {"category": "Other Shopping", "monthly_cap": 900})},
-        {"message": answer("Raising it to $900 would cover it. Approve the card if you want it."), "hold": hold}], hold)
+        {"message": answer("Raising it to $900 would cover it. Approve the card if you want it."), "hold": hold}], hold, clock)
     assert t.result[0] == 504 and t.result[1] == {"error": chat.LATE}, (t.result, pending_rows())
     # (the Nightly once found no card here, with the answer's request made: what its tool step gave the model shows why)
     told = [m.get("content") for m in gated.requests[-1].get("messages", []) if m.get("role") == "tool"]
@@ -570,7 +592,8 @@ def test_the_helper_waits_for_the_last_request_even_when_the_first_came_before_i
     the scheduler), it waits for that one request only and takes the write lock before the tool step: the turn ends LATE
     at the step's _in_time with no card, the first request's cost its only row, and no second request. The test above
     then fails exactly as the Nightly did (504 LATE, no card, ai_calls ['ok'])."""
-    monkeypatch.setattr(chat, "TIMEOUT", HELD_TIMEOUT)
+    clock = TurnClock()
+    monkeypatch.setattr(chat, "time", clock)
     main, real = threading.get_ident(), config.db_path
 
     def after_the_first_request():
@@ -589,7 +612,7 @@ def test_the_helper_waits_for_the_last_request_even_when_the_first_came_before_i
 
     monkeypatch.setattr(chat, "_isolated", counted)
     monkeypatch.setattr(config, "db_path", after_the_first_request)
-    t = held_past_the_deadline(app, gated, script, hold)
+    t = held_past_the_deadline(app, gated, script, hold, clock)
     monkeypatch.setattr(config, "db_path", real)
     assert t.result == (504, {"error": chat.LATE}), t.result
     assert len(gated.requests) == 2, (f"the helper let go after {len(gated.requests)} request(s): tool steps {steps}, "
@@ -603,12 +626,13 @@ def test_a_held_turn_whose_tool_step_is_as_slow_as_a_starved_machines_still_reac
                                                                                                     monkeypatch):
     """t_37bf3e0b: with the fixed helper, a starved run (taskpolicy -b, 4 CPU hogs, 3 Chromes) failed the publish test
     above at iteration 25 of a loop: wait_requests(2, 20) was False, its tool step's child process (up to 1.79 s
-    measured there) having taken the turn past a 2 s deadline before its second request. Here that step takes 2.1 s
-    more than its own; the test above still gets its second request, and its 504 with the card withdrawn."""
+    measured there) having taken the turn past a 2 s deadline before its second request. Nightly 49856497950 did the
+    same to the 6 s deadline that replaced it. Here that step takes 6.1 s more than its own; the test above still gets
+    its second request, and its 504 with the card withdrawn."""
     real = chat._isolated
 
     def slow(*a, **k):
-        time.sleep(2.1)
+        time.sleep(6.1)
         return real(*a, **k)
 
     monkeypatch.setattr(chat, "_isolated", slow)
@@ -663,23 +687,25 @@ def test_a_turn_stuck_behind_another_writer_gives_up_by_its_deadline_and_settle(
     """The turn's database waits keep its clock: the provider answers an error while another writer holds the
     database for good. Settling the request's cost and withdrawing the card wait until SETTLE after the deadline at
     most (not the database's 30 s each); the turn has ended while the writer still holds on, and its card stays held,
-    undecidable, for reconcile(). (HELD_TIMEOUT, not 1 s: the write's first step is a cold child process, and Nightly
-    43038094270's 1 s deadline expired before the turn could even send its second request.)"""
-    monkeypatch.setattr(chat, "TIMEOUT", HELD_TIMEOUT)
+    undecidable, for reconcile(). (TurnClock, not a short deadline: the write's first step is a cold child process, and
+    Nightly 43038094270's 1 s deadline expired before the turn could even send its second request.)"""
+    clock = TurnClock()
+    monkeypatch.setattr(chat, "time", clock)
     monkeypatch.setattr(chat, "SETTLE", 0.5, raising=False)   # (so this runs, and fails on its timing, on code without it)
     hold = threading.Event()
     gated.script = [{"message": call_msg("finance_set_cap", {"category": "Other Shopping", "monthly_cap": 900})},
                     {"status": 500, "raw": b'{"error": {"message": "boom"}}', "hold": hold}]
-    start = time.monotonic()
+    start = clock.monotonic()
     t = Asking(app, "Raise Shopping?")
     t.start()
     holder = sqlite3.connect(config.db_path(), timeout=5)
     try:
         assert gated.wait_requests(2, 20)
         holder.execute("BEGIN IMMEDIATE")
+        clock.jump_to(start + chat.TIMEOUT - HELD_LEFT)
         hold.set()
-        t.join(chat.TIMEOUT + 0.5 + SLACK)
-        took, running = round(time.monotonic() - start, 3), t.is_alive()
+        t.join(start + chat.TIMEOUT + 0.5 + SLACK - clock.monotonic())
+        took, running = round(clock.monotonic() - start, 3), t.is_alive()
     finally:
         hold.set()
         holder.rollback()

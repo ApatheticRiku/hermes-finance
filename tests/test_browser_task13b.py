@@ -136,7 +136,8 @@ def test_the_condition_control_asks_carfax_within_the_guard(site, browser, on):
     toast = until(browser, "document.querySelector('#toast.on') && document.querySelector('#toast').textContent")
     assert toast.startswith("Condition: Excellent. Trade-in $14,090 by Carfax")
     assert len(on.opened) == 1 and json.loads(on.fetches[-1]["body"])["condition"] == "excellent"
-    until(browser, "document.querySelector('#page .vd-seg button[aria-pressed=true]').textContent === 'Excellent'")
+    # (the toast comes before the page's reload has drawn: until then a skeleton stands there, with no button to read)
+    until(browser, "document.querySelector('#page .vd-seg button[aria-pressed=true]')?.textContent === 'Excellent'")
     run(browser, click("#page .vd-seg .seg button", "Fair"))                 # the same day: saved, Carfax not asked
     toast = until(browser, "(() => { const t = document.querySelector('#toast.on'); "
                            "return t && t.textContent.startsWith('Condition: Fair') && t.textContent; })()")
@@ -153,7 +154,7 @@ def test_the_loan_picker_links_the_loan_and_the_equity_follows(site, browser, on
     run(browser, click("#page .vd-actions .btn", "Edit"))
     until(browser, "document.querySelector('#f-linked_loan_id') && 1")
     options = browser.js("[...document.querySelectorAll('#f-linked_loan_id option')].map((o) => o.textContent)")
-    assert options[0] == "None" and any(o.startswith("Car Loan · Zenith Financial Services") for o in options)
+    assert options[0] == "None" and any(o.startswith("Car Loan · Zenith Financial Services · $5,907.88") for o in options)
     run(browser, "(() => { const s = document.getElementById('f-linked_loan_id'); "
                  "s.value = [...s.options].find((o) => o.textContent.startsWith('Car Loan')).value; "
                  "s.dispatchEvent(new Event('change', {bubbles: true})); return 1; })()",

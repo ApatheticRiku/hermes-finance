@@ -378,8 +378,8 @@ usage: finance manual add [-h] --kind
                           [--vehicle-make VEHICLE_MAKE] [--vehicle-model VEHICLE_MODEL]
                           [--vehicle-year VEHICLE_YEAR] [--vin VIN] [--vehicle-trim VEHICLE_TRIM]
                           [--mileage MILEAGE] [--zip ZIP_CODE] [--condition VEHICLE_CONDITION]
-                          [--address ADDRESS] [--loan LINKED_LOAN_ID] [--as-of BALANCE_AS_OF]
-                          [--json]
+                          [--address ADDRESS] [--loan LINKED_LOAN_ID]
+                          [--synced-loan LINKED_ACCOUNT_ID] [--as-of BALANCE_AS_OF] [--json]
 
 options:
   -h, --help            show this help message and exit
@@ -422,6 +422,10 @@ options:
   --loan LINKED_LOAN_ID
                         vehicles / property: the id of the manual loan it's financed by (its
                         equity)
+  --synced-loan LINKED_ACCOUNT_ID
+                        vehicles / property: the account_id of the synced loan or mortgage it's
+                        financed by (its equity); takes the place of --loan, and the other way
+                        round
   --as-of BALANCE_AS_OF
                         YYYY-MM-DD the balance was true (default: today)
   --json
@@ -437,7 +441,8 @@ usage: finance manual edit [-h] [--name NAME] [--institution INSTITUTION] [--sub
                            [--vehicle-make VEHICLE_MAKE] [--vehicle-model VEHICLE_MODEL]
                            [--vehicle-year VEHICLE_YEAR] [--vin VIN] [--vehicle-trim VEHICLE_TRIM]
                            [--mileage MILEAGE] [--zip ZIP_CODE] [--condition VEHICLE_CONDITION]
-                           [--address ADDRESS] [--loan LINKED_LOAN_ID] [--as-of BALANCE_AS_OF]
+                           [--address ADDRESS] [--loan LINKED_LOAN_ID]
+                           [--synced-loan LINKED_ACCOUNT_ID] [--as-of BALANCE_AS_OF]
                            [--clear FIELD] [--use-estimate] [--json]
                            id
 
@@ -484,12 +489,16 @@ options:
   --loan LINKED_LOAN_ID
                         vehicles / property: the id of the manual loan it's financed by (its
                         equity)
+  --synced-loan LINKED_ACCOUNT_ID
+                        vehicles / property: the account_id of the synced loan or mortgage it's
+                        financed by (its equity); takes the place of --loan, and the other way
+                        round
   --as-of BALANCE_AS_OF
                         YYYY-MM-DD the balance was true (default: today)
   --clear FIELD         unset an optional field (repeatable): institution, subtype, credit_limit,
                         interest_rate, original_amount, monthly_payment, match_pattern,
                         vehicle_make, vehicle_model, vehicle_year, vin, vehicle_trim, mileage,
-                        zip_code, address, vehicle_condition, linked_loan_id
+                        zip_code, address, vehicle_condition, linked_loan_id, linked_account_id
   --use-estimate        vehicles / property: follow the estimate again instead of your value
   --json
 ```

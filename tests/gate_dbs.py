@@ -35,7 +35,9 @@ checks run against. No real data, no Plaid.
            month's unused cap rolls in) and Other Transport (overspent: nothing rolls), and the Alpaca live account (a week of
            ACTIVE snapshots with two positions and cash, its cached site icon); and TASK-21's bills (add_bills): a gas
            bill whose amount changes, LADWP tracked by hand every 2 months with its usual amount, a pending agent change;
-           and TASK-22f's payment in transit (add_transit): $212.34 from Nova Checking to the Chase card ••3591 yesterday
+           and TASK-22f's payment in transit (add_transit): $212.34 from Nova Checking to the Chase card ••3591 yesterday;
+           and issue #67's synced loans (add_synced_loans): the Condo's mortgage with its payment, rate and payoff, and the
+           Cabin's, whose bank reports the balance only
   (only full and features have a saved Custom selection: on the other four the first read saves TASK-14's "Cash & debts" one)
 
     uv run python tests/gate_dbs.py /tmp/some-dir        # writes full.db, nocaps.db, empty.db, ... there
@@ -529,7 +531,26 @@ def add_bills(conn, today: date) -> None:
                              "Claude Desktop")
 
 
-def build_features(path: Path, today: date | None = None) -> None:
+def add_synced_loans(conn, today: date) -> None:
+    """Issue #67: two mortgages a bank syncs, each linked to a home, so the gates draw the loan picker with a synced loan
+    and both cards: everything reported (the Condo), and only the balance (the Cabin)."""
+    due = demo_data_month_day(today, 1, 1)
+    loans = (("acc_nova_mtg", "Nova Home Mortgage", "2093", 268410.55, "Condo"),
+             ("acc_nova_mtg2", "Nova Second Home Loan", "4417", 402115.2, "Cabin"))
+    with conn:
+        for account_id, name, mask, balance, home in loans:
+            conn.execute("INSERT INTO accounts (account_id, item_id, name, mask, type, subtype, current_balance, iso_currency, "
+                         "updated_at) VALUES (?, 'demo_nova', ?, ?, 'loan', 'mortgage', ?, 'USD', ?)",
+                         (account_id, name, mask, balance, db.now()))
+            conn.execute("INSERT INTO balance_snapshots (account_id, date, current, iso_currency) "
+                         "SELECT ?, date, ?, 'USD' FROM (SELECT DISTINCT date FROM balance_snapshots)", (account_id, balance))
+            conn.execute("UPDATE manual_accounts SET linked_account_id = ? WHERE kind = 'property' AND name = ?", (account_id, home))
+        conn.execute("INSERT INTO liabilities (account_id, kind, item_id, minimum_payment_amount, next_payment_due_date, "
+                     "interest_rate, updated_at) VALUES ('acc_nova_mtg', 'mortgage', 'demo_nova', 1742.18, ?, 4.125, ?)",
+                     (due, db.now()))
+
+
+def build_features(path: Path, today: date | None = None, synced_loans: bool = True) -> None:
     today = today or date.today()
     # The demo is built from this DB (scripts/build_demo.py), so it keeps the pending connection out: a visitor cannot
     # resolve it in a read-only demo, and a stuck "Waiting for verification" row would be the only thing to click. The
@@ -537,6 +558,8 @@ def build_features(path: Path, today: date | None = None) -> None:
     build_full(path, today, pending=False)
     conn = db.connect(path)
     add_features(conn, today)
+    if synced_loans:   # not in the demo: scripts/build_demo.py adds its own mortgage
+        add_synced_loans(conn, today)
     conn.close()
 
 
@@ -546,10 +569,12 @@ BUILDERS = {"full": build_full, "nocaps": build_nocaps, "empty": build_empty, "h
 AUTH_KINDS = ("signin", "signin-setup")
 
 
-def build(kind: str, path: Path, today: date | None = None, pending: bool = True) -> Path:
+def build(kind: str, path: Path, today: date | None = None, pending: bool = True, synced_loans: bool = True) -> Path:
     today = today or date.today()
     if kind == "full":   # the gate's pending connection (issue #41) is left out by callers that need a synced scene
         build_full(path, today, pending=pending)
+    elif kind == "features":
+        build_features(path, today, synced_loans=synced_loans)
     else:
         BUILDERS[kind](path, today)
     # The layout plan includes rule suggestions. Seed actual user-filed charges that produce one through the

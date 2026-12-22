@@ -675,7 +675,7 @@ table.tx { width: 100%; border-collapse: separate; border-spacing: 0; background
 select.cat { appearance: none; -webkit-appearance: none; border: 1px solid transparent; background-color: #1d2331; border-radius: 9px;
   padding: 5px 28px 5px 10px; font-size: 14px; max-width: 180px; cursor: pointer;
   background-image: linear-gradient(45deg, transparent 50%, #9ba2b6 50%), linear-gradient(135deg, #9ba2b6 50%, transparent 50%);
-  background-position: calc(100% - 14px) 50%, calc(100% - 10px) 50%; background-size: 4px 4px; background-repeat: no-repeat; }
+  background-position: calc(100% - 14px) 50%, calc(100% - 10px) 50%; background-size: 4px 4px, 4px 4px; background-repeat: no-repeat; }
 select.cat.review { background-color: rgba(245, 180, 84, .13); color: #ffc977; border-color: rgba(245, 180, 84, .32); }
 select.cat.done { background-color: rgba(79, 209, 165, .13); color: #72e3bb; }
 select.cat:disabled { opacity: .6; }
@@ -958,6 +958,7 @@ button.dl:hover { background: var(--card2); border-radius: 12px; }
 .inp.sel select { flex: 1; min-width: 0; height: 100%; background: transparent; border: 0; outline: 0; font-size: 15.5px;
   padding: 0 14px; appearance: none; -webkit-appearance: none; cursor: pointer; }
 .inp.sel select option { background: var(--card2); }
+.fld[data-key=linked_loan_id] select { text-overflow: ellipsis; }
 .fld.bad .inp, .fld.bad .chips button { border-color: rgba(255, 123, 123, .7); }
 .ferr { font-size: 13px; color: #ffa3a3; margin-top: 6px; }
 .ferr:empty { display: none; }
@@ -1210,6 +1211,8 @@ dl.vd-kv.one > div:nth-child(2) { border-top: 1px solid var(--line); }
   background: #171c28; border: 1px solid var(--line); font-size: 13.5px; font-weight: 550; line-height: 1.3; }
 .vd-chip svg.i { width: 15px; height: 15px; color: var(--ok); stroke-width: 2.4; }
 .vd-chip small { color: var(--dim); font-weight: 500; font-size: 13px; }
+.vd-why, .vd-unsaid { margin-top: 14px; font-size: 14.5px; color: var(--mut); }
+.vd-why + .vd-legend { margin-top: 10px; }
 .vd-foot { margin-top: 14px; font-size: 13px; color: var(--dim); }
 .vd-foot .lnk { font-size: 13.5px; }
 .vd-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 18px; padding-top: 16px;

@@ -1352,6 +1352,15 @@
     // a chart is built before its canvas is on the page, so its first draw is a resize (never animated): once it's
     // attached, put it back at the baseline and grow it in
     if (S.animate) requestAnimationFrame(() => { if (S.charts.includes(c) && c.canvas && c.canvas.isConnected) { c.reset(); c.update(); } });
+    // the browser's GPU process restarted: the canvas comes back empty and unscaled, and Chart.js doesn't look. Its next
+    // draw would be half size on a 2x screen, so put the scale back and draw the chart as it stood
+    canvas.addEventListener('contextrestored', () => {
+      if (!S.charts.includes(c)) return;
+      const ratio = c.currentDevicePixelRatio;
+      c.ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      c.stop();
+      c.update('none');
+    });
     return c;
   }
 
@@ -2286,7 +2295,7 @@
     modal('These accounts may already be connected', h('div', {},
       h('p', {}, `These accounts may already be connected through ${label}. If this is a different login (e.g. a joint account), connect it anyway; otherwise use Reconnect.`),
       h('p', {class: 'nc warn'}, 'Continuing can count shared accounts twice in your totals.'),
-      overlaps.length ? h('ul', {class: 'mut'}, overlaps.map((a) => h('li', {}, `${a.name} ••${a.mask}`))) : null),
+      overlaps.length ? h('ul', {class: 'mut'}, overlaps.map((a) => h('li', {}, a.mask ? `${a.name} ••${a.mask}` : a.name))) : null),
       [{label: 'Connect anyway', primary: true, onclick: () => { closeModal(); again(); }},
         {label: 'Cancel', onclick: () => { closeModal(); declineIt(); }}]);
   }
@@ -2596,27 +2605,92 @@
     return {n, month: addMonths(firstMonth, n - 1), method: apr ? 'amortized' : 'simple'};
   }
 
-  function field(f, value, kind) {
+  // The loan a car / home is financed by, as one value: "manual:3" (linked_loan_id), "synced:<account_id>"
+  // (linked_account_id), or "" for none. An asset has at most one.
+  const loanKey = (m) => (!m ? '' : m.linked_account_id ? `synced:${m.linked_account_id}` : m.linked_loan_id ? `manual:${m.linked_loan_id}` : '');
+  const loanLink = (key) => (key.startsWith('synced:') ? {linked_account_id: key.slice(7)}
+    : key ? {linked_loan_id: Number(key.slice(7))} : {linked_loan_id: null, linked_account_id: null});
+
+  // The loan picker (issue #67): the loans the banks sync, then the ones typed in by hand (/api/accounts loan_options).
+  function loanField(f, id, eid, lab, err, value, existing) {
+    const loans = ((S.accounts && S.accounts.loan_options) || []).map((l) => ({...l, key: `${l.synced ? 'synced' : 'manual'}:${l.id}`}));
+    const heldBy = {};   // a loan has one car / home: picking one that is linked elsewhere moves it here (api.py)
+    for (const m of (S.accounts && S.accounts.manual) || []) {
+      if (loanKey(m) && !(existing && m.id === existing.id)) heldBy[loanKey(m)] = acctName(m.name);
+    }
+    const nameOf = (l) => acctName(l.name) || 'Loan';
+    const bankOf = (l) => instShort(l.institution);   // two banks can use the same name for a loan
+    const titled = (name, bank) => (bank ? `${name} · ${bank}` : name);
+    const figures = (l) => `${l.mask ? ` ••${l.mask}` : ''} · ${l.balance == null ? 'no balance yet' : moneyIn(l.currency, l.balance, true)}`;
+    const held = (l) => (heldBy[l.key] ? ` · linked to ${heldBy[l.key]}` : '');
+    const option = (l) => h('option', {value: l.key, selected: value === l.key}, titled(nameOf(l), bankOf(l)) + figures(l) + held(l));
+    const group = (label, list) => (list.length ? h('optgroup', {label}, list.map(option)) : null);
+    // Its bank is disconnected or stopped sharing it: the link stays (it works again when the loan is back) until another
+    // choice is saved
+    const away = value.startsWith('synced:') && !loans.some((l) => l.key === value);
+    const sel = h('select', {id, name: f.key, 'aria-describedby': `${eid} h-${f.key}`}, h('option', {value: ''}, 'None'),
+      away ? h('option', {value, selected: true}, "A synced loan that isn't available now") : null,
+      group('Synced from your banks', loans.filter((l) => l.synced)), group('Added by you', loans.filter((l) => !l.synced)));
+    const hint = h('div', {class: 'hint', id: `h-${f.key}`});
+    const wrap = h('div', {class: `fld${f.half ? ' h' : ''}`, dataset: {key: f.key}}, h('label', {for: id}, lab),
+      h('div', {class: 'inp sel'}, sel), err, hint);
+    const explain = () => {
+      const l = loans.find((x) => x.key === sel.value);
+      if (!loans.length && !away) {
+        fill(hint, 'No loans yet. Link the bank that holds it, or ',
+          h('button', {class: 'lnk', type: 'button', onclick: () => wrap.leave('form:loan')}, 'add the loan by hand'), '.');
+      } else if (away && sel.value === value) {
+        fill(hint, "The app can't get this loan from its bank now, so there is no equity to show. The link works again if the loan comes back.");
+      } else {
+        const old = l && l.retained_booked && l.balance != null;   // carried forward: the card shows no equity from it either
+        fill(hint, old ? `Its balance is carried forward${l.booked_as_of ? ` from ${fmtDate(l.booked_as_of.slice(0, 10), true)}` : ''}. Equity shows once the balance syncs.`
+          : 'Its balance comes off the value as your equity.',
+          l && l.synced && !old ? ` It updates each time ${instShort(l.institution) || 'your bank'} syncs, so there is nothing to edit here.` : null,
+          l && heldBy[l.key] ? ` Saving moves it here from ${heldBy[l.key]}.` : null);
+      }
+    };
+    // The closed field is one line: the longer of a long name and a long bank ends in "…" there, so the balance after them
+    // is never cut. The list keeps both whole.
+    const cut = (text) => `${text.replace(/…$/, '').slice(0, -1).trimEnd()}…`;
+    const fit = () => {
+      const css = getComputedStyle(sel);
+      const room = sel.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight) - 4;
+      if (room <= 0) return;
+      const pen = document.createElement('canvas').getContext('2d');
+      pen.font = `${css.fontWeight} ${css.fontSize} ${css.fontFamily}`;
+      for (const o of sel.options) {
+        const l = loans.find((x) => x.key === o.value);
+        if (!l) continue;
+        let name = nameOf(l);
+        let bank = bankOf(l);
+        if (o.selected) {
+          while (Math.max(name.length, bank.length) > 4 && pen.measureText(titled(name, bank) + figures(l)).width > room) {
+            if (name.length >= bank.length) name = cut(name);
+            else bank = cut(bank);
+          }
+        }
+        o.textContent = titled(name, bank) + figures(l) + held(l);
+      }
+    };
+    const refit = () => (sel.isConnected ? fit() : window.removeEventListener('resize', refit));
+    requestAnimationFrame(() => { fit(); window.addEventListener('resize', refit); });   // once the sheet is laid out
+    sel.addEventListener('change', () => { explain(); fit(); wrap.dispatchEvent(new Event('input', {bubbles: true})); });
+    explain();
+    wrap.leave = openAdd;   // addForm asks first when something typed would be lost
+    wrap.getValue = () => sel.value;
+    wrap.input = sel;
+    wrap.focusFirst = () => sel.focus();
+    return wrap;
+  }
+
+  function field(f, value, kind, existing) {
     const id = `f-${f.key}`;
     const eid = `e-${f.key}`;
     const lab = [f.label, f.optional ? h('em', {}, '· optional') : null];
     const err = h('div', {class: 'ferr', id: eid, role: 'alert'});
     let control;
     let get;
-    if (f.type === 'loan') {  // a vehicle / property: the manual loan it's financed by (its equity), or none
-      const loans = ((S.accounts && S.accounts.manual) || []).filter((m) => m.kind === 'loan' && !m.archived_at);
-      const sel = h('select', {id, name: f.key, 'aria-describedby': eid},
-        h('option', {value: ''}, loans.length ? 'None' : 'None (add the loan first)'),
-        loans.map((l) => h('option', {value: String(l.id), selected: value === l.id},
-          `${l.name}${l.institution ? ` · ${l.institution}` : ''} · ${moneyIn(l.currency, l.balance, true)} left`)));
-      const wrap = h('div', {class: `fld${f.half ? ' h' : ''}`, dataset: {key: f.key}}, h('label', {for: id}, lab),
-        h('div', {class: 'inp sel'}, sel), err, h('div', {class: 'hint'}, 'Its balance comes off the value as your equity.'));
-      sel.addEventListener('change', () => wrap.dispatchEvent(new Event('input', {bubbles: true})));
-      wrap.getValue = () => sel.value;
-      wrap.input = sel;
-      wrap.focusFirst = () => sel.focus();
-      return wrap;
-    }
+    if (f.type === 'loan') return loanField(f, id, eid, lab, err, value, existing);
     if (f.type === 'currency') {
       const chosen = currencyCode(value) || CUR.code;
       const sel = h('select', {id, name: f.key, 'aria-describedby': eid},
@@ -2707,7 +2781,7 @@
       const c = String(raw || '').trim().toUpperCase();
       return /^[A-Z0-9]{1,12}$/.test(c) ? [c, null] : [null, 'Pick a currency'];
     }
-    if (f.type === 'loan') return [raw ? Number(raw) : null, null];
+    if (f.type === 'loan') return [raw, null];
     const text = String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim();
     if (!text) return f.optional ? [null, null] : [null, `${f.label} is required`];
     if (f.type === 'money') {
@@ -2751,7 +2825,8 @@
     if (!F) return;
     const K = KIND[F.kind];
     const edit = Boolean(existing);
-    const fields = F.f.map((f) => field(f, existing ? existing[f.key] : (f.type === 'currency' ? CUR.code : null), F.kind));
+    const fields = F.f.map((f) => field(f, f.type === 'loan' ? loanKey(existing) : existing ? existing[f.key]
+      : (f.type === 'currency' ? CUR.code : null), F.kind, existing));
     const byKey = Object.fromEntries(F.f.map((f, i) => [f.key, fields[i]]));
     const currencyField = byKey.currency;
     const repaintMoney = () => {
@@ -2789,6 +2864,24 @@
       confirmBox.hidden = false;
       confirmBox.querySelector('button').focus();
     }}, icon('archive'), 'Archive') : null;
+    if (byKey.linked_loan_id) {
+      const typed = () => JSON.stringify(fields.map((x) => String(x.getValue() || '')));
+      const opened = typed();
+      byKey.linked_loan_id.leave = (step) => {
+        if (typed() === opened) {
+          openAdd(step);
+          return;
+        }
+        fill(confirmBox, h('b', {}, 'Leave this form?'), " What you changed here won't be saved.",
+          h('div', {class: 'row'}, h('button', {class: 'btn', type: 'button', onclick: () => openAdd(step)}, 'Leave and add the loan'),
+            h('button', {class: 'btn ghost', type: 'button', onclick: () => {
+              confirmBox.hidden = true;
+              byKey.linked_loan_id.focusFirst();
+            }}, 'Keep editing')));
+        confirmBox.hidden = false;
+        confirmBox.querySelector('button').focus();
+      };
+    }
     const form = h('form', {novalidate: true}, val ? val.box : null,
       h('div', {class: 'flds'}, fields), preview, F.note ? h('div', {class: 'hint', style: {'margin-top': '14px'}}, F.note) : null,
       val ? val.note : null, formErr,
@@ -2805,6 +2898,8 @@
         if (error) {
           markBad(fields[i], error);
           firstBad = firstBad || fields[i];
+        } else if (f.type === 'loan') {
+          if (value !== loanKey(existing)) Object.assign(body, loanLink(value));
         } else if (!edit || !sameValue(f, value, existing[f.key])) {
           body[f.key] = value;  // an edit sends only what changed, so a balance moved by a payment since stays
         }
@@ -2827,7 +2922,7 @@
           est ? ` ${est.ok ? est.message : `No estimate: ${est.message}`}.` : ''], [], {timeout: est && !est.ok ? 9000 : 4500, error: Boolean(est && !est.ok)});
         refresh();
       } catch (err) {
-        const target = err.field && byKey[err.field];
+        const target = err.field && byKey[err.field === 'linked_account_id' ? 'linked_loan_id' : err.field];
         if (target) {
           markBad(target, err.message);
           target.focusFirst();
@@ -2926,7 +3021,7 @@
   function sameValue(f, value, old) {
     if (value == null || old == null) return value == null && old == null;
     if (f.type === 'money') return Math.round(value * 100) === Math.round(old * 100);
-    if (f.type === 'pct' || f.type === 'year' || f.type === 'loan') return Number(value) === Number(old);
+    if (f.type === 'pct' || f.type === 'year') return Number(value) === Number(old);
     return String(value) === String(old);
   }
 
@@ -4430,7 +4525,7 @@
     if (foreign.length) {
       const totals = {};
       for (const a of foreign) if (a.signed != null) totals[a.currency] = (totals[a.currency] || 0) + (a.signed || 0);
-      const rows = foreign.map((a) => h('div', {class: 'account-entry'}, h('div', {class: 'li acct r2'},
+      const rows = foreign.map((a) => h('div', {class: 'account-entry'}, h('div', {class: 'li acct r2', dataset: {account: a.id}},
         ia(a.institution || a.name, 's'),
         h('span', {class: 'grow'}, h('b', {class: 'nmrow'},
           h('span', {class: 'nm', title: a.name || ''}, acctName(a.name) || 'Account'),
@@ -4452,6 +4547,19 @@
     later.forEach((fn) => fn());
     pack(grid);
     pack(grid2);
+    if (S.showAccount) showAccount(S.showAccount);
+  }
+
+  // "See it on Accounts" (a synced loan's card): bring that account's row into view, its group unfolded
+  function showAccount(id) {
+    S.showAccount = null;
+    const row = [...document.querySelectorAll('#page .acctgrp [data-account]')].find((x) => x.dataset.account === id);
+    if (!row) return;
+    const shut = row.closest('.acctgrp.shut');
+    if (shut) shut.querySelector('.gfold').click();
+    row.tabIndex = -1;
+    row.focus({preventScroll: true});
+    row.scrollIntoView({block: 'center'});
   }
 
   // ---------- the Custom net worth's sheet (TASK-15) ---------------------------------------------------------------
@@ -4774,19 +4882,44 @@
       return card({title, icon: 'wallet', rgb: RGB.ok}, msgBox('No loan linked', h('span', {}, 'Pick its loan in ',
         h('button', {class: 'lnk', type: 'button', onclick: () => openAdd(`edit:${d.id}`)}, 'Edit'), ' to see your equity.')));
     }
+    const thing = d.kind === 'vehicle' ? 'car' : 'home';
     const share = l.loan_share == null ? 1 : l.loan_share;
-    return card({cls: 'vd-eq', title, icon: 'wallet', rgb: RGB.ok},
-      h('p', {class: 'sub'}, `${l.name}${l.institution ? ` · ${l.institution}` : ''}`),
-      h('div', {class: 'vd-lbl'}, 'Equity (value − loan)'),
-      bigMoney(l.equity, `s${l.equity < 0 ? ' bad' : ''}`, l.equity < 0),
-      h('div', {class: 'vd-bar', role: 'img', 'aria-label': `Loan ${Math.round(share * 100)}% of the value, equity ${Math.round((1 - share) * 100)}%`},
-        h('i', {class: 'ln', style: {width: pct(share)}}), share < 1 ? h('i', {class: 'eq', style: {width: pct(1 - share)}}) : null),
-      h('div', {class: 'vd-legend'}, h('span', {}, h('i', {class: 'ln'}), 'Loan ', h('b', {class: 'v'}, money2(l.balance))),
-        h('span', {}, h('i', {class: 'eq'}), 'Equity ', h('b', {class: 'v'}, money2(l.equity)))),
-      h('dl', {class: 'vd-kv one'}, kv('Payment', l.monthly_payment ? `${money2(l.monthly_payment)}/mo` : '—'),
-        kv('Paid off', l.payoff_month ? monthYear(l.payoff_month) : '—',
-          l.payments_left != null ? `${plural(l.payments_left, 'payment')} left${l.interest_rate ? ` at ${l.interest_rate}% APR` : ''}` : null)),
-      h('div', {class: 'vd-foot'}, h('button', {class: 'lnk', type: 'button', dataset: {loan: String(l.id)}}, 'Loan details')));
+    const bank = instShort(l.institution) || 'The bank';
+    // A bank's monthly payment can include taxes and insurance, and it doesn't say: its payoff date is an estimate.
+    // The note stays on one line: this card sets the height of the one next to it
+    const paysOff = kv('Paid off', l.payoff_month ? monthYear(l.payoff_month) : '—', l.payments_left == null ? null
+      : l.synced ? 'Estimate from the full payment' : `${plural(l.payments_left, 'payment')} left${l.interest_rate ? ` at ${l.interest_rate}% APR` : ''}`);
+    // A synced loan shows only what its bank reports, and one line says what it doesn't. A manual loan keeps its two rows.
+    const rows = [!l.synced || l.monthly_payment ? kv('Payment', l.monthly_payment ? `${moneyIn(l.currency, l.monthly_payment, true)}/mo` : '—') : null,
+      l.synced && l.interest_rate != null ? kv('Interest rate', `${l.interest_rate}%`) : null,
+      !l.synced || l.payoff_month ? paysOff : null].filter(Boolean);
+    const waits = (l.balance == null || l.retained_booked) && l.monthly_payment && l.interest_rate != null;   // the payoff comes with the balance
+    const missing = !l.synced || l.payoff_month || waits || l.balance <= 0 && l.balance != null ? null
+      : l.monthly_payment ? 'payoff date' : 'payment or payoff date';
+    // No equity without a current balance, or across currencies (nothing is converted): say which
+    const foreign = l.balance != null && l.currency !== d.currency;
+    const why = l.equity != null ? null : foreign ? `The loan is in ${l.currency} and the ${thing} is in ${d.currency}, so equity can't be worked out.`
+      : 'Equity shows once the balance syncs.';
+    const owed = l.balance == null ? null
+      : h('span', {}, h('i', {class: 'ln'}), 'Loan ', h('b', {class: 'v'}, moneyIn(l.currency, l.balance, true)));
+    const carried = l.balance == null || !l.retained_booked ? null
+      : h('span', {class: 'vd-carried'}, l.booked_as_of ? `Carried forward · observed ${fmtDate(l.booked_as_of.slice(0, 10), true)}` : 'Carried forward · date unknown');
+    return card({cls: 'vd-eq', title, icon: 'wallet', rgb: RGB.ok,
+      help: l.synced ? tag('Synced', 'sf', 'Its balance comes from your bank') : null},
+      h('p', {class: 'sub'}, `${acctName(l.name)}${l.institution ? ` · ${instShort(l.institution)}` : ''}`),
+      why ? [h('p', {class: 'vd-why'}, why), owed ? h('div', {class: 'vd-legend'}, owed, carried) : null] : [
+        h('div', {class: 'vd-lbl'}, 'Equity (value − loan)'),
+        d.currency === CUR.code ? bigMoney(l.equity, `s${l.equity < 0 ? ' bad' : ''}`, l.equity < 0)
+          : h('div', {class: `big v s${l.equity < 0 ? ' bad' : ''}`}, moneyIn(d.currency, l.equity, true)),
+        h('div', {class: 'vd-bar', role: 'img', 'aria-label': `Loan ${Math.round(share * 100)}% of the value, equity ${Math.round((1 - share) * 100)}%`},
+          h('i', {class: 'ln', style: {width: pct(share)}}), share < 1 ? h('i', {class: 'eq', style: {width: pct(1 - share)}}) : null),
+        h('div', {class: 'vd-legend'}, owed,
+          h('span', {}, h('i', {class: 'eq'}), 'Equity ', h('b', {class: 'v'}, moneyIn(d.currency, l.equity, true))))],
+      rows.length ? h('dl', {class: 'vd-kv one'}, rows) : null,
+      missing ? h('p', {class: 'vd-unsaid'}, `${bank} doesn't share the ${missing} for this loan.`) : null,
+      l.synced && l.excluded ? null : h('div', {class: 'vd-foot'}, l.synced   // left out of the totals: Accounts has no row for it
+        ? h('a', {class: 'lnk', href: '#/accounts', onclick: () => { S.showAccount = l.id; }}, 'See it on Accounts')
+        : h('button', {class: 'lnk', type: 'button', dataset: {loan: String(l.id)}}, 'Loan details')));
   }
 
   function historyCard(d, later) {

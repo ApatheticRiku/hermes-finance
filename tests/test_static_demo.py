@@ -339,6 +339,28 @@ def test_car_and_landmark_pages_show_a_photo_and_their_estimates(built):
             assert d['details']['mileage'] == a['mileage'], d['name']
 
 
+def test_a_property_is_linked_to_a_synced_mortgage(built):
+    """Issue #67: one landmark's page shows equity from a mortgage a connected bank reports. The debt is in the net worth
+    line from the day the homes are (never a debt without its home), and the demo's Custom selection leaves out both."""
+    _, dist = built
+    core = json.loads((dist / 'demo/data/core.json').read_text())['core']
+    accounts = core['/api/accounts']
+    linked = [m for m in accounts['manual'] if m['linked_account_id']]
+    assert [m['kind'] for m in linked] == ['property']
+    option = next(o for o in accounts['loan_options'] if o['id'] == linked[0]['linked_account_id'])
+    assert option['synced'] and option['balance'] > 0 and re.fullmatch(r'acc_\d\d', option['id'])   # the renamed id
+    page = core[f"/api/manual/{linked[0]['id']}/detail"]
+    loan = page['loan']
+    assert (loan['id'], loan['name'], loan['balance']) == (option['id'], option['name'], option['balance'])
+    assert loan['equity'] == round(page['value']['amount'] - loan['balance'], 2) > 0
+    assert loan['monthly_payment'] and loan['interest_rate'] and loan['payoff_month'] and loan['next_payment']
+    assert {option['id'], f"manual:{linked[0]['id']}"} <= set(accounts['networth_excluded'])
+    history = accounts['net_worth']['history']
+    assert all(h['net'] > 0 for h in history)
+    homes = [h for h in history if h['assets'] > page['value']['amount']]
+    assert all(h['debts'] > loan['balance'] for h in homes) and len(homes) >= len(history) - 1
+
+
 def test_no_bill_is_late_on_the_build_day_and_history_covers_a_year(built):
     """t_d31fda2a: the generator's last cycle left some monthly bills unpaid, so the demo opened on 'late' bills. The build
     now records their payment on the due day (pay_late_bills) and backfills a year of weekly balances (extend_history),

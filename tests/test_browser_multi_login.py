@@ -98,7 +98,9 @@ window.fetch = (url, opts) => {
              'account), connect it anyway; otherwise use Reconnect. Continuing can count shared accounts twice ' +
              'in your totals.',
       code: 'possible_same_login', connection_label: 'Chase',
-      overlapping: [{name: 'Everyday Checking', mask: '1234'}],
+      overlapping: body.metadata && body.metadata.institution.institution_id === 'ins_nodigits'
+        ? [{name: 'Everyday Checking', mask: '1234'}, {name: 'Fictional Balance', mask: ''}]
+        : [{name: 'Everyday Checking', mask: '1234'}],
       attempt_id: 7, attempt_token: 'tok-one-use', pending_item_id: pending ? 'item_stub' : null});
   }
   return _fetch(url, opts);
@@ -284,6 +286,22 @@ def test_an_overlap_asks_connect_anyway_and_reposts_the_same_token(browser, site
     # the answer presents that exact question: its id and its one-use token (the server refuses anything else)
     assert exchanges[1][1]["attempt_id"] == 7 and exchanges[1][1]["attempt_token"] == "tok-one-use"
     assert browser.js("window.__reloads") == 1        # the page would refresh to show the new connection
+    assert browser.problems() == []
+
+
+def test_an_account_without_digits_is_listed_by_its_name_alone(browser, site):
+    """Issue #66: no last-4 digits means just the name, never an empty "••" after it."""
+    accounts(browser, site)
+    browser.js(OPEN_LINK_SHEET)
+    click(browser, "Add another account")
+    settle(browser)
+    browser.js("window.__finish('public-test', {institution: {institution_id: 'ins_nodigits', name: 'Chase'}, "
+               "accounts: [{id: 'link_acc', mask: null, name: 'Fictional Balance', subtype: 'paypal'}]}, false)")
+    settle(browser, 2)
+    listed = browser.js("[...document.querySelectorAll('#sheet ul.mut li')].map((li) => li.textContent)")
+    assert listed == ["Everyday Checking ••1234", "Fictional Balance"], listed
+    click(browser, "Cancel")
+    settle(browser)
     assert browser.problems() == []
 
 

@@ -25,6 +25,8 @@ def test_upgrade(tmp_path):
     old.close()
     conn = db.connect(path)
     for name, rows in original.items():
+        if name == 'manual_accounts':   # v31 (synced loan) adds one column, NULL on every row
+            rows = [(*r, None) for r in rows]
         assert rows == [tuple(r) for r in conn.execute(f'SELECT * FROM "{name}"')]
     assert not conn.execute('PRAGMA foreign_key_check').fetchall()
 

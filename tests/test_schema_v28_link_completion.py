@@ -58,7 +58,7 @@ def test_v27_upgrades_to_v28_and_keeps_every_row(tmp_path):
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     db.init_schema(conn)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION == 30
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION == 31
     assert _rows(conn, cols) == before                       # every pre-existing table, row and value: unchanged
     link_cols = [r[1] for r in conn.execute("PRAGMA table_info(link_attempts)")]
     assert link_cols[-1] == "completion" and len(set(link_cols)) == len(link_cols)
@@ -76,7 +76,7 @@ def test_the_upgrade_is_idempotent_and_keeps_a_rerun_schema(tmp_path):
     master = sorted(tuple(r) for r in conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master"))
     rows = _rows(conn, {t: [r[1] for r in conn.execute(f"PRAGMA table_info({t})")] for t in _tables(conn)})
     db.init_schema(conn)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 30
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 31
     assert sorted(tuple(r) for r in conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master")) == master
     assert _rows(conn, {t: [r[1] for r in conn.execute(f"PRAGMA table_info({t})")] for t in _tables(conn)}) == rows
     conn.close()

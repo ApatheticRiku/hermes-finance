@@ -92,19 +92,21 @@ instead of guessing:
 2. On the server, before the exchange: it compares the accounts Link just saw (mask; name and subtype as extra
    detail) with the accounts of every Item at that bank, including an Item whose first sync has not stored its
    accounts yet (the accounts Link reported are kept on that exchange's `link_attempts` row). No overlap → exchange.
-   Any overlap → `possible_same_login`: nothing is exchanged, and the page says *"These accounts may already be
-   connected through <label>. If this is a different login (e.g. a joint account), connect it anyway; otherwise use
-   Reconnect. Continuing can count shared accounts twice in your totals."* The 409 also carries that question's id
-   and a one-use token; **Connect anyway** answers that exact question (the same public token, the same accounts
-   shown) with `confirm_overlap: true`, and only then is it exchanged. An answer from another signed-in session, after
-   30 minutes, after the accounts changed, or a second click is refused. An overlap is ambiguous, not proof: Plaid
-   documents that masks are not unique, and two logins at one bank can both see the same joint account, so the owner
-   decides.
+   An account the bank reports without last-4 digits (PayPal's balance, for example) can't be compared: if this is the
+   only Plaid login at that bank it connects, and if there is another one, connected or still pending, that counts as
+   an overlap. Any overlap → `possible_same_login`: nothing is exchanged, and the page says *"These accounts may
+   already be connected through <label>. If this is a different login (e.g. a joint account), connect it anyway;
+   otherwise use Reconnect. Continuing can count shared accounts twice in your totals."* The 409 also
+   carries that question's id and a one-use token; **Connect anyway** answers that exact question (the same public
+   token, the same accounts shown) with `confirm_overlap: true`, and only then is it exchanged. An answer from another
+   signed-in session, after 30 minutes, after the accounts changed, after another login was added at that bank (when an
+   account has no digits), or a second click is refused. An overlap is ambiguous, not proof: Plaid documents that masks
+   are not unique, and two logins at one bank can both see the same joint account, so the owner decides.
 3. After the exchange, Plaid's own answer decides whether the Item counts: the app reads the Item's institution and
    accounts from Plaid (`/item/get`, `/accounts/get`), never from the page. If they overlap an existing login and are
-   not the evidence the owner just approved — another connection with the same mask, another account, or nothing was
-   approved — if either lookup fails, or if Plaid reports an account without a mask (an overlap on it could not be
-   ruled out), the Item is stored as **pending verification**: its token is kept (in
+   not the evidence the owner just approved — another connection with the same mask, another account, an account without
+   digits while another login exists at that bank, or nothing was approved — or if either lookup fails or lists no
+   accounts, the Item is stored as **pending verification**: its token is kept (in
    `tokens.pending.jsonl`, never in the active journal, until activation), it uses its slot, but it is **not synced
    and not counted** in Accounts, net worth or anything else. Accounts shows *"Waiting for verification · not in
    totals yet"* and a **Check again** button, which repeats the lookup and asks about an overlap then. Such an Item is
@@ -162,7 +164,7 @@ and in Sandbox, and off for Paid. On Paid, an agent's `refresh=true` needs your 
 |---|---|
 | `config error: Plaid credentials file not found` or `missing PLAID_CLIENT_ID` | No keys yet: paste them in the wizard or Settings, or add them to the env file. |
 | `All 10 Plaid Trial slots are used` | The [limit](#slots). Reconnect still works. |
-| `… may already be connected through … If this is a different login (e.g. a joint account), connect it anyway; otherwise use Reconnect.` | The [overlap check](#duplicates) found accounts that match accounts of an existing connection at that bank. Matching masks are not proof: nothing was exchanged. Connect anyway (which answers that exact question) if this really is a different login, or use Reconnect for a broken one. |
+| `… may already be connected through … If this is a different login (e.g. a joint account), connect it anyway; otherwise use Reconnect.` | The [overlap check](#duplicates) found accounts that match accounts of an existing connection at that bank, or an account without last-4 digits at a bank that already has a connection. Neither is proof: nothing was exchanged. Connect anyway (which answers that exact question) if this really is a different login, or use Reconnect for a broken one. |
 | `Link did not report the accounts of this login …` | The duplicate check needs Link's accounts. Nothing was exchanged. |
 | A connection reads `Waiting for verification · not in totals yet` | Plaid has not confirmed this login's accounts (or they may overlap an existing login): it is stored but not synced or counted. Use **Check again** on Accounts, or **Cancel** to stop waiting (the slot stays used, nothing is revoked at Plaid). |
 | `Demo mode only uses Plaid Sandbox, and the saved keys are for Production` | Demo mode is on with Production keys. Choose *Connect real banks* in Settings → Connections. |

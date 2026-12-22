@@ -291,6 +291,11 @@ def strip_new(d: dict) -> dict:
     if isinstance(acc, dict):
         acc.pop("networth_excluded", None)
         acc.pop("networth_presets", None)
+        # v31 (synced loan, issue #67): what the car / home form can link to. No number of its own: each manual option
+        # repeats its loan's balance. (The old code reads the upgraded rows, so `linked_account_id` is in both dumps.)
+        if (options := acc.pop("loan_options", None)) is not None:
+            assert {o["id"]: o["balance"] for o in options if not o["synced"]} == \
+                {m["id"]: m["balance"] for m in acc["manual"] if m["kind"] == "loan"}
         # v21 (SimpleFIN): the status block and every row's provider are new metadata. They are set aside only while
         # nothing is connected and every row is Plaid's; a connected SimpleFIN changes the totals and must still fail.
         sf = acc.pop("simplefin", None)
