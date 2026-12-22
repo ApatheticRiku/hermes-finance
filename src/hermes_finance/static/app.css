@@ -675,7 +675,7 @@ table.tx { width: 100%; border-collapse: separate; border-spacing: 0; background
 select.cat { appearance: none; -webkit-appearance: none; border: 1px solid transparent; background-color: #1d2331; border-radius: 9px;
   padding: 5px 28px 5px 10px; font-size: 14px; max-width: 180px; cursor: pointer;
   background-image: linear-gradient(45deg, transparent 50%, #9ba2b6 50%), linear-gradient(135deg, #9ba2b6 50%, transparent 50%);
-  background-position: calc(100% - 14px) 50%, calc(100% - 10px) 50%; background-size: 4px 4px; background-repeat: no-repeat; }
+  background-position: calc(100% - 14px) 50%, calc(100% - 10px) 50%; background-size: 4px 4px, 4px 4px; background-repeat: no-repeat; }
 select.cat.review { background-color: rgba(245, 180, 84, .13); color: #ffc977; border-color: rgba(245, 180, 84, .32); }
 select.cat.done { background-color: rgba(79, 209, 165, .13); color: #72e3bb; }
 select.cat:disabled { opacity: .6; }

@@ -136,7 +136,8 @@ def test_the_condition_control_asks_carfax_within_the_guard(site, browser, on):
     toast = until(browser, "document.querySelector('#toast.on') && document.querySelector('#toast').textContent")
     assert toast.startswith("Condition: Excellent. Trade-in $14,090 by Carfax")
     assert len(on.opened) == 1 and json.loads(on.fetches[-1]["body"])["condition"] == "excellent"
-    until(browser, "document.querySelector('#page .vd-seg button[aria-pressed=true]').textContent === 'Excellent'")
+    # (the toast comes before the page's reload has drawn: until then a skeleton stands there, with no button to read)
+    until(browser, "document.querySelector('#page .vd-seg button[aria-pressed=true]')?.textContent === 'Excellent'")
     run(browser, click("#page .vd-seg .seg button", "Fair"))                 # the same day: saved, Carfax not asked
     toast = until(browser, "(() => { const t = document.querySelector('#toast.on'); "
                            "return t && t.textContent.startsWith('Condition: Fair') && t.textContent; })()")

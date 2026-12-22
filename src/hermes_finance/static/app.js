@@ -1352,6 +1352,15 @@
     // a chart is built before its canvas is on the page, so its first draw is a resize (never animated): once it's
     // attached, put it back at the baseline and grow it in
     if (S.animate) requestAnimationFrame(() => { if (S.charts.includes(c) && c.canvas && c.canvas.isConnected) { c.reset(); c.update(); } });
+    // the browser's GPU process restarted: the canvas comes back empty and unscaled, and Chart.js doesn't look. Its next
+    // draw would be half size on a 2x screen, so put the scale back and draw the chart as it stood
+    canvas.addEventListener('contextrestored', () => {
+      if (!S.charts.includes(c)) return;
+      const ratio = c.currentDevicePixelRatio;
+      c.ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      c.stop();
+      c.update('none');
+    });
     return c;
   }
 
