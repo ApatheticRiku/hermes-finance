@@ -154,7 +154,7 @@ def test_the_loan_picker_links_the_loan_and_the_equity_follows(site, browser, on
     run(browser, click("#page .vd-actions .btn", "Edit"))
     until(browser, "document.querySelector('#f-linked_loan_id') && 1")
     options = browser.js("[...document.querySelectorAll('#f-linked_loan_id option')].map((o) => o.textContent)")
-    assert options[0] == "None" and any(o.startswith("Car Loan · $5,907.88") for o in options)
+    assert options[0] == "None" and any(o.startswith("Car Loan · Zenith Financial Services · $5,907.88") for o in options)
     run(browser, "(() => { const s = document.getElementById('f-linked_loan_id'); "
                  "s.value = [...s.options].find((o) => o.textContent.startsWith('Car Loan')).value; "
                  "s.dispatchEvent(new Event('change', {bubbles: true})); return 1; })()",
