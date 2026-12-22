@@ -6,6 +6,8 @@ Slot safety (Plaid Trial = 10 Items for the life of the account):
   * a suspected duplicate is never exchanged: Link's accounts (mask, name, subtype) are compared with the accounts of
     every live Item at that bank (and with the accounts Link reported for Items that have not synced yet), and an
     overlap asks the owner first — 409 possible_same_login, nothing sent to Plaid's token exchange;
+  * an account without last-4 digits (mask null) cannot be compared, so a login that includes one asks the same
+    question whenever another Plaid login exists at that bank, and connects when it is the only one (issue #66);
   * the question is bound to that one attempt: a one-use token issued with the 409, the public token it was asked
     about and the accounts shown. "Connect anyway" must present all three; a different or stale answer is refused;
   * one Link completion is one `link_attempts` row (`completion` = SHA-256 of its public token): a repeated
@@ -486,14 +488,19 @@ def _record_attempt(conn, outcome, inst_id, inst_name, item_id=None, error=None,
         return _insert_attempt(conn, outcome, inst_id, inst_name, item_id, error, accounts, completion)
 
 
-def _evidence_digest(connections: list[str], keys: list[dict]) -> str:
+def _evidence_digest(connections: list[str], keys: list[dict], undigited: list[dict], logins: list[str]) -> str:
     """What the owner was shown with the 409: the existing connection(s) the overlapping accounts were found on
     (stable identity: each account's mask bound to that connection's item_id) and those connections' labels. Account
     display names are left out on purpose: Plaid may word the same account differently in Link's metadata and in
-    /accounts/get, while the connection it belongs to does not change."""
-    return _hash(json.dumps({"connections": sorted(connections),
-                             "accounts": sorted([k["mask"], k["item_id"]] for k in keys)},
-                            sort_keys=True, separators=(",", ":")))
+    /accounts/get, while the connection it belongs to does not change.
+
+    Accounts without digits have only their names to go by, so those are bound (a differently worded one asks again,
+    which is the safe side), together with every login they could belong to: a login added since is a new question."""
+    evidence = {"connections": sorted(connections), "accounts": sorted([k["mask"], k["item_id"]] for k in keys)}
+    if undigited and logins:
+        evidence["no_digits"] = sorted(" ".join(a["name"].split()).casefold() for a in undigited)
+        evidence["logins"] = sorted(logins)
+    return _hash(json.dumps(evidence, sort_keys=True, separators=(",", ":")))
 
 
 def _issue_challenge(conn, attempt_id: int, public_token: str | None, digest: str, owner: str | None) -> str:
@@ -511,25 +518,27 @@ def _issue_challenge(conn, attempt_id: int, public_token: str | None, digest: st
 def _require_match(conn, row: sqlite3.Row, attempt_token, public_token, digest, owner, code: str) -> sqlite3.Row:
     """That confirmation is for this attempt, this public token and the evidence shown, from the same session, in time
     and not answered before. Anything else is refused before the public token is used."""
+    # a stored Item is asked about again from its own row: connecting the bank again would add a second Item
+    step = "Use Check again on Accounts" if row["outcome"] == "exchanged_pending" else "Connect the bank again"
     # expiry first: a question that lapsed says so even though settling it also closed it ("already answered")
     if row["challenge_expires_at"] and row["challenge_expires_at"] < now():
-        raise LinkRefused("The question expired before it was answered. Connect the bank again.", 409,
+        raise LinkRefused(f"The question expired before it was answered. {step}.", 409,
                           code="overlap_confirmation_expired")
     if row["settled_how"] is not None:
-        raise LinkRefused("That question was already answered. Connect the bank again to be asked once more.",
+        raise LinkRefused(f"That question was already answered. {step} to be asked once more.",
                           409, code=code)
     if (not attempt_token or not row["challenge_hash"]
             or not hmac.compare_digest(str(row["challenge_hash"]), _hash(attempt_token))):
-        raise LinkRefused("This confirmation does not belong to the question that was asked. Connect the bank again.",
+        raise LinkRefused(f"This confirmation does not belong to the question that was asked. {step}.",
                           409, code=code)
     if (public_token is not None and row["public_token_hash"]
             and not hmac.compare_digest(str(row["public_token_hash"]), _hash(public_token))):
         raise LinkRefused("This confirmation was for a different Link result. Connect the bank again.", 409, code=code)
     if row["evidence_hash"] and not hmac.compare_digest(str(row["evidence_hash"]), digest):
-        raise LinkRefused("The accounts shown changed since the question was asked. Connect the bank again.",
+        raise LinkRefused(f"The accounts shown changed since the question was asked. {step}.",
                           409, code=code)
     if row["owner"] and row["owner"] != (owner or ""):
-        raise LinkRefused("This question was asked in another signed-in session. Connect the bank again.",
+        raise LinkRefused(f"This question was asked in another signed-in session. {step}.",
                           409, code=code)
     return row
 
@@ -619,7 +628,7 @@ def live_accounts(conn: sqlite3.Connection, institution_id: str,
 
 def link_accounts(metadata_accounts: list[dict]) -> list[dict]:
     """The accounts Link reported, reduced to what tells one login from another: name, mask and subtype. No ids;
-    an account without a mask is dropped (there is nothing to compare it with)."""
+    an account without a mask is dropped (there is nothing to compare it with; see accounts_without_digits)."""
     out: list[dict] = []
     for meta in metadata_accounts or []:
         if not isinstance(meta, dict):
@@ -632,6 +641,31 @@ def link_accounts(metadata_accounts: list[dict]) -> list[dict]:
         if len(out) >= MAX_REPORTED_ACCOUNTS:
             break
     return out
+
+
+def accounts_without_digits(accounts: list[dict]) -> list[dict]:
+    """The accounts of a login (as Link or Plaid reports them) that carry no usable mask, so no comparison can say
+    whether an existing login already has them. Never cut short: missing one would connect the login unasked."""
+    return [{"name": _text(a.get("name"), MAX_TEXT), "mask": "", "subtype": _text(a.get("subtype"), MAX_SUBTYPE)}
+            for a in accounts if isinstance(a, dict) and not _mask(a.get("mask"))]
+
+
+def other_logins(conn: sqlite3.Connection, institution_id: str, institution_name: str | None,
+                 exclude_item_id: str | None = None) -> list[str]:
+    """The item_ids of every other Plaid login at this bank, pending ones included, oldest first. Read from `items`,
+    not from the known accounts: a login whose accounts have no digits, or were never stored, still exists.
+
+    An Item whose bank Plaid never confirmed (/item/get failed) has no institution id. It counts when its name is this
+    bank's, or when either name is missing: asking once too often is safe, connecting a second copy is not."""
+    def key(name) -> str:
+        return _text(name).casefold()
+
+    name = key(institution_name)
+    return [r["item_id"] for r in conn.execute(
+                "SELECT item_id, institution_id, institution_name FROM items WHERE provider='plaid' "
+                "AND removed_at IS NULL AND item_id IS NOT ? ORDER BY created_at", (exclude_item_id,))
+            if r["institution_id"] == institution_id
+            or (not r["institution_id"] and (not name or key(r["institution_name"]) in ("", name)))]
 
 
 def reported_accounts(conn: sqlite3.Connection, institution_id: str,
@@ -669,18 +703,21 @@ def known_accounts(conn: sqlite3.Connection, institution_id: str,
     return out
 
 
-def find_overlap(conn: sqlite3.Connection, reported: list[dict],
-                 known: list[dict]) -> tuple[list[dict], list[str], str]:
-    """-> (the overlapping accounts as display labels, the labels of the connections they already belong to, the
-    evidence digest the question is bound to).
+def find_overlap(conn: sqlite3.Connection, reported: list[dict], institution_id: str, institution_name: str | None,
+                 exclude_item_id: str | None = None) -> tuple[list[dict], list[str], str]:
+    """-> (the accounts to ask about as display labels, the labels of the connections they may already belong to, the
+    evidence digest the question is bound to). Nothing to ask about = the login may be connected.
 
     An equal mask is an overlap, not proof of the same login: Plaid documents that masks are not unique, and two
     logins at one bank can both see the same joint account. So this only ever asks the owner (nothing is exchanged,
     removed or revoked on the strength of browser-posted metadata). The digest binds the answer to the account *and*
     the existing connection it was found on, so Plaid reporting the same mask on another connection is a new question.
+
+    An account without a mask may be on any other login at the bank, so while there is one it is asked about too.
     """
     from .report import connection_labels   # one source for a connection's display label (report.py)
     labels = connection_labels(conn)
+    known = known_accounts(conn, institution_id, exclude_item_id)
     accounts_out: list[dict] = []
     connections_out: list[str] = []
     keys: list[dict] = []
@@ -699,12 +736,22 @@ def find_overlap(conn: sqlite3.Connection, reported: list[dict],
                 connections_out.append(label)
             keys.append({"mask": mask, "item_id": a.get("item_id")})
             break
-    return accounts_out, connections_out, _evidence_digest(connections_out, keys)
+    undigited = accounts_without_digits(reported)
+    logins = other_logins(conn, institution_id, institution_name, exclude_item_id) if undigited else []
+    if logins:
+        for a in undigited:
+            entry = {"name": a["name"] or "Account", "mask": ""}
+            if entry not in accounts_out:
+                accounts_out.append(entry)
+        connections_out.extend(label for label in dict.fromkeys(labels[i] for i in logins)
+                               if label not in connections_out)
+    return accounts_out, connections_out, _evidence_digest(connections_out, keys, undigited, logins)
 
 
 def _provider_evidence(client: PlaidClient, access_token: str) -> tuple[str | None, list[dict] | None]:
     """What Plaid itself says about the Item just exchanged: its institution id and its accounts (mask, name and
-    subtype only). Either half may be None: a lookup that fails is never filled in from browser-posted metadata."""
+    subtype only). Either half may be None: a lookup that fails is never filled in from browser-posted metadata.
+    Every account is returned: the check must see them all, and only the stored copy is cut (MAX_REPORTED_ACCOUNTS)."""
     inst_id = None
     try:
         candidate = (client.item_get(access_token).get("item") or {}).get("institution_id")
@@ -722,14 +769,12 @@ def _provider_evidence(client: PlaidClient, access_token: str) -> tuple[str | No
         return inst_id, None
     return inst_id, [{"name": _text(a.get("name"), MAX_TEXT), "mask": _mask(a.get("mask")),
                       "subtype": _text(a.get("subtype"), MAX_SUBTYPE)}
-                     for a in raw if isinstance(a, dict)][:MAX_REPORTED_ACCOUNTS]
+                     for a in raw if isinstance(a, dict)]
 
 
-def _comparison_ready(provider_accounts: list[dict] | None) -> bool:
-    """Provider accounts that can all be compared: every one carries a usable mask. One without a mask could be the
-    very account an existing login already has, and no comparison can rule that out, so the Item waits (pending) rather
-    than being counted. An empty list is not evidence either."""
-    return bool(provider_accounts) and all(a["mask"] for a in provider_accounts)
+def _connections_label(connections: list[str]) -> str:
+    """Every connection the accounts may already be on, in one phrase: the owner decides by these names."""
+    return " or ".join(connections) or "an existing connection"
 
 
 def _overlap_message(label: str) -> str:
@@ -828,12 +873,13 @@ def exchange(conn: sqlite3.Connection, client: PlaidClient, public_token: str, m
             raise LinkRefused("Link did not report the accounts of this login, so an existing connection cannot "
                               "be told apart; refusing to exchange.", 400)
         reported = link_accounts(accounts)
-        if not reported:
+        seen = reported + accounts_without_digits(accounts)
+        if not seen:
             _record_attempt(conn, "rejected", inst_id, inst_name, error="no usable accounts in Link metadata",
                             completion=completion)
             raise LinkRefused("Link did not report the accounts of this login, so an existing connection cannot "
                               "be told apart; refusing to exchange.", 400)
-        overlaps, connections, digest = find_overlap(conn, reported, known_accounts(conn, inst_id))
+        overlaps, connections, digest = find_overlap(conn, seen, inst_id, inst_name)
         if confirm_overlap is not True:
             used = conn.execute("SELECT 1 FROM link_attempts WHERE completion=? AND item_id IS NOT NULL LIMIT 1",
                                 (completion,)).fetchone()
@@ -849,7 +895,7 @@ def exchange(conn: sqlite3.Connection, client: PlaidClient, public_token: str, m
             confirmed = _require_match(conn, row, attempt_token, public_token, digest, owner,
                                        code="overlap_confirmation_invalid")
         elif overlaps:
-            label = connections[0] if connections else "an existing connection"
+            label = _connections_label(connections)
             row = _question_row(conn, public_token, completion)
             with conn:
                 if row is None:
@@ -902,12 +948,12 @@ def exchange(conn: sqlite3.Connection, client: PlaidClient, public_token: str, m
         # Provider identity and accounts win: browser-posted metadata only asked the question above.
         provider_inst_id, provider_accounts = _provider_evidence(client, access_token)
         stored_inst_id = provider_inst_id   # None stays None: a failed lookup never promotes the posted id
-        if provider_inst_id is None or not _comparison_ready(provider_accounts):
-            # incomplete evidence (no identity, or an account without a mask): stored, but never counted until resolved
+        if provider_inst_id is None or not provider_accounts:
+            # incomplete evidence (no identity, or no accounts): stored, but never counted until resolved
             state, question = PENDING_VERIFICATION, None
         else:
             provider_overlaps, provider_connections, provider_digest = find_overlap(
-                conn, provider_accounts, known_accounts(conn, stored_inst_id))
+                conn, provider_accounts, stored_inst_id, inst_name)
             if provider_overlaps and (confirmed is None or not confirmed["evidence_hash"]
                                       or not hmac.compare_digest(str(confirmed["evidence_hash"]), provider_digest)):
                 # Plaid's evidence is not the evidence the owner approved (another connection, another account, or
@@ -915,7 +961,7 @@ def exchange(conn: sqlite3.Connection, client: PlaidClient, public_token: str, m
                 state, question = PENDING_VERIFICATION, (provider_overlaps, provider_connections, provider_digest)
             else:
                 state, question = "active", None
-        snapshot = provider_accounts if provider_accounts is not None else reported
+        snapshot = (provider_accounts if provider_accounts is not None else reported)[:MAX_REPORTED_ACCOUNTS]
         pending_question = None
         with conn:   # the Item and the accounts behind it land together (the next link compares with them)
             if confirmed is not None:
@@ -953,7 +999,7 @@ def exchange(conn: sqlite3.Connection, client: PlaidClient, public_token: str, m
             return _activate_and_sync(conn, client, item_id, stored_inst_id, inst_name, backup_error)
         if pending_question is not None:
             row_id, token, (provider_overlaps, provider_connections, _digest) = pending_question
-            label = provider_connections[0] if provider_connections else "an existing connection"
+            label = _connections_label(provider_connections)
             raise LinkRefused(_overlap_message(label), 409, code="possible_same_login",
                               extra={"overlapping": provider_overlaps, "connection_label": label,
                                      "attempt_id": row_id, "attempt_token": token, "pending_item_id": item_id})
@@ -978,17 +1024,17 @@ def verify(conn: sqlite3.Connection, client: PlaidClient, item_id: str, confirm_
         row = conn.execute("SELECT * FROM link_attempts WHERE item_id=? AND outcome='exchanged_pending' "
                            "ORDER BY id DESC LIMIT 1", (item_id,)).fetchone()
         provider_inst_id, provider_accounts = _provider_evidence(client, item["access_token"])
-        if provider_inst_id is None or not _comparison_ready(provider_accounts):
+        if provider_inst_id is None or not provider_accounts:
             raise LinkRefused("Plaid has not confirmed this login's accounts yet, so it stays out of your totals. "
                               "Try Check again in a moment.", 409, code="verification_pending")
         overlaps, connections, digest = find_overlap(
-            conn, provider_accounts, known_accounts(conn, provider_inst_id, exclude_item_id=item_id))
+            conn, provider_accounts, provider_inst_id, item["institution_name"], exclude_item_id=item_id)
         if overlaps:
             if row is not None and confirm_overlap is True:
                 _require_match(conn, row, attempt_token, None, digest, owner,
                                code="overlap_confirmation_invalid")
             else:
-                label = connections[0] if connections else "an existing connection"
+                label = _connections_label(connections)
                 if row is None:
                     row_id = _record_attempt(conn, "exchanged_pending", provider_inst_id,
                                              item["institution_name"], item_id)
@@ -1024,7 +1070,7 @@ def verify(conn: sqlite3.Connection, client: PlaidClient, item_id: str, confirm_
                 # the first sync stores the accounts (then _activate_and_sync drops it)
                 conn.execute("UPDATE link_attempts SET settled_at=?, settled_how='confirmed', accounts=?, "
                              "owner=NULL, challenge_hash=NULL, public_token_hash=NULL, evidence_hash=NULL WHERE id=?",
-                             (now(), json.dumps(provider_accounts), row["id"]))
+                             (now(), json.dumps(provider_accounts[:MAX_REPORTED_ACCOUNTS]), row["id"]))
         # The verification is committed: only now may the record be published to the active journal. If that write
         # fails the pending copy stays, the Item is active, and the next sweep promotes it from the DB.
         promoted = True

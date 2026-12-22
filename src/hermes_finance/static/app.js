@@ -2295,7 +2295,7 @@
     modal('These accounts may already be connected', h('div', {},
       h('p', {}, `These accounts may already be connected through ${label}. If this is a different login (e.g. a joint account), connect it anyway; otherwise use Reconnect.`),
       h('p', {class: 'nc warn'}, 'Continuing can count shared accounts twice in your totals.'),
-      overlaps.length ? h('ul', {class: 'mut'}, overlaps.map((a) => h('li', {}, `${a.name} ••${a.mask}`))) : null),
+      overlaps.length ? h('ul', {class: 'mut'}, overlaps.map((a) => h('li', {}, a.mask ? `${a.name} ••${a.mask}` : a.name))) : null),
       [{label: 'Connect anyway', primary: true, onclick: () => { closeModal(); again(); }},
         {label: 'Cancel', onclick: () => { closeModal(); declineIt(); }}]);
   }
