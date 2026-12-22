@@ -9,10 +9,9 @@ from hermes_finance import api, db, reports, reports_page
 from test_reports_numbers import TODAY, TS, _account, _txn, books  # noqa: F401
 
 
-def _payroll(books, amounts, *, account="acc_chk"):
-    first = TODAY - timedelta(days=59)
+def _payroll(books, amounts, *, account="acc_chk", first=TODAY - timedelta(days=59), step=14):
     for i, amount in enumerate(amounts):
-        _txn(books, f"pay_new_{i}", (first + timedelta(days=i * 14)).isoformat(), -amount,
+        _txn(books, f"pay_new_{i}", (first + timedelta(days=i * step)).isoformat(), -amount,
              "Example Payroll", "wages", account=account)
     return f"{account}|USD|example payroll"
 
@@ -53,6 +52,113 @@ def test_automatic_payroll_prefers_regular_checks_over_a_moderate_outlier(books,
     payload = reports.forecast(books, forecast_day)
     assert _events(payload, "paycheck") == [(day, 1300) for day in unfiltered]
     assert "payday_needs_review" not in next(s for s in payload["paychecks"]["detected"] if s["key"] == key)
+
+
+@pytest.mark.parametrize(("changed", "amount", "total", "review"), [
+    ([910], 1300, 2600, None),
+    ([910] * 2, 910, 1820, None),
+    ([910] * 3, 910, 1820, None),
+    ([910] * 4, 910, 1820, None),
+    ([1820], 1300, 2600, "2026-11-12"),
+    ([1460, 1460, 1820], 1460, 2920, "2026-11-12"),
+    ([1820, 1810], 1810, 3620, None),
+    ([1690] * 2, 1690, 3380, None),
+    ([1690] * 3, 1690, 3380, None),
+    ([1690] * 4, 1690, 3380, None),
+])
+def test_pay_amount_changes_on_payday_keep_the_schedule(books, changed, amount, total, review):
+    first = date(2026, 11, 12) - timedelta(weeks=2 * (7 + len(changed)))
+    key = _payroll(books, [1300] * 8 + changed, first=first)
+    result = reports.forecast(books, TODAY, paychecks={key: "add"})
+    assert _events(result, "paycheck") == [("2026-11-26", amount), ("2026-12-10", amount)]
+    assert result["expected"]["in"] == total
+    source = next(s for s in result["paychecks"]["detected"] if s["key"] == key)
+    assert (source["cadence"], source["last_date"], source.get("payday_needs_review")) == (
+        "biweekly", "2026-11-12", review)
+    assert any("check whether" in warning and "Example Payroll" in warning for warning in result["warnings"]) == bool(review)
+
+
+def test_on_schedule_amount_changes_count_even_with_a_separate_bonus(books):
+    key = _payroll(books, [1300] * 8 + [910, 910, 1300], first=date(2026, 6, 25))
+    _txn(books, "off_cycle_bonus", "2026-11-14", -5000, "Example Payroll", "wages")
+    api.save_settings(books, {"reports_paycheck_overrides": {key: True}})
+    result = reports.forecast(books, TODAY)
+    assert _events(result, "paycheck") == [("2026-11-26", 910), ("2026-12-10", 910)]
+    assert result["expected"]["in"] == 1820
+
+
+def test_a_delayed_regular_paycheck_and_an_extra_do_not_fill_the_same_cycle(books):
+    key = _payroll(books, [1300] * 8 + [910, 910], first=date(2026, 7, 24))
+    # Nov 13 really was short. The Nov 27 credit is separate from payroll, which arrived Monday instead of Friday.
+    _txn(books, "monday_paycheck", "2026-11-30", -1300, "Example Payroll", "wages")
+    result = reports.forecast(books, date(2026, 12, 1), paychecks={key: "add"})
+    assert _events(result, "paycheck") == [("2026-12-14", 1300), ("2026-12-28", 1300)]
+    assert result["expected"]["in"] == 2600
+
+
+@pytest.mark.parametrize(("posted", "today", "events", "total"), [
+    # Four days after the credit is too close for a separate weekly paycheck; six days fits the cadence.
+    ("2026-12-29", date(2026, 12, 30), [("2027-01-05", 1300), ("2027-01-12", 1300)], 2600),
+    ("2026-12-31", date(2027, 1, 1), [("2027-01-07", 910), ("2027-01-14", 910)], 1820),
+])
+def test_changed_weekly_amounts_must_fit_separate_pay_cycles(books, posted, today, events, total):
+    key = _payroll(books, [1300] * 8 + [910, 910], first=date(2026, 10, 23), step=7)
+    _txn(books, "regular_paycheck", posted, -1300, "Example Payroll", "wages")
+    result = reports.forecast(books, today, 14, paychecks={key: "add"})
+    assert _events(result, "paycheck") == events
+    assert result["expected"]["in"] == total
+
+
+@pytest.mark.parametrize("extra_on_payday", [False, True])
+def test_a_holiday_shift_does_not_make_the_next_off_cycle_credit_a_paycheck(books, extra_on_payday):
+    key = _payroll(books, [1300] * 8, first=date(2026, 10, 2), step=7)
+    _txn(books, "early_paycheck", "2026-11-26", -1300, "Example Payroll", "wages")
+    if extra_on_payday:
+        _txn(books, "holiday_credit", "2026-11-26", -1250, "Example Payroll", "wages")
+    _txn(books, "extra_credit", "2026-12-03", -910, "Example Payroll", "wages")
+    result = reports.forecast(books, date(2026, 12, 4), 14, paychecks={key: "add"})
+    assert _events(result, "paycheck") == [("2026-12-04", 1300), ("2026-12-10", 1300), ("2026-12-17", 1300)]
+    assert result["expected"]["in"] == 3900
+
+    for day, amount in [("2026-12-04", 1300), ("2026-12-11", 1300), ("2026-12-18", 910), ("2026-12-25", 910)]:
+        _txn(books, f"pay_{day}", day, -amount, "Example Payroll", "wages")
+    if extra_on_payday:
+        _txn(books, "friday_credit", "2026-12-11", -1250, "Example Payroll", "wages")
+    result = reports.forecast(books, date(2026, 12, 26), 14, paychecks={key: "add"})
+    assert _events(result, "paycheck") == [("2027-01-01", 910), ("2027-01-08", 910)]
+    assert result["expected"]["in"] == 1820
+
+
+def test_a_raise_on_a_short_months_last_day_preserves_the_month_end_schedule(books):
+    for day, amount in [("2026-08-31", 1300), ("2026-09-30", 1300), ("2026-10-31", 1300),
+                        ("2026-11-30", 1690), ("2026-12-31", 1690)]:
+        _txn(books, f"pay_{day}", day, -amount, "Example Payroll", "wages")
+    key = "acc_chk|USD|example payroll"
+    result = reports.forecast(books, date(2027, 1, 1), 60, paychecks={key: "add"})
+    assert _events(result, "paycheck") == [("2027-01-31", 1690), ("2027-02-28", 1690)]
+
+
+def test_a_changed_bimonthly_paycheck_keeps_the_established_month_end_anchor(books):
+    for day, amount in [("2025-12-31", 1300), ("2026-02-28", 1300), ("2026-04-30", 1300),
+                        ("2026-06-30", 1690)]:
+        _txn(books, f"pay_{day}", day, -amount, "Example Payroll", "wages")
+    key = "acc_chk|USD|example payroll"
+    result = reports.forecast(books, date(2026, 6, 30), 62, paychecks={key: "add"})
+    source = next(s for s in result["paychecks"]["detected"] if s["key"] == key)
+    assert source["last_date"] == "2026-06-30"
+    assert (source["anchor_day"], source["next_expected"]) == (31, "2026-08-31")
+    assert result["expected"]["in"] == 0
+
+
+def test_credits_on_one_shifted_monthly_payday_do_not_confirm_a_new_anchor(books):
+    for i, day in enumerate(["2026-04-30", "2026-05-31", "2026-06-30", "2026-07-31", "2026-08-31",
+                             "2026-09-28", "2026-09-28", "2026-09-28"]):
+        _txn(books, f"month_end_{i}", day, -1300, "Example Payroll", "wages")
+    _txn(books, "extra_credit", "2026-10-28", -910, "Example Payroll", "wages")
+    key = "acc_chk|USD|example payroll"
+    result = reports.forecast(books, date(2026, 10, 28), paychecks={key: "add"})
+    assert _events(result, "paycheck") == [("2026-10-28", 1300)]
+    assert result["expected"]["in"] == 1300
 
 
 @pytest.mark.parametrize(("posted", "forecast_day", "events"), [
