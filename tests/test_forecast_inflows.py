@@ -100,12 +100,149 @@ def test_shifted_pay_amount_counts_without_moving_payday(books, posted, precedin
         posted, "2026-12-18", None)
 
 
-def test_competing_amount_changes_do_not_fill_a_payday(books):
+@pytest.mark.parametrize(("credits", "last_date", "review"), [
+    ([(3, 910), (4, 920)], "2026-12-04", None),
+    ([(3, 910), (5, 920)], "2026-11-20", "2026-12-04"),
+    ([(4, 910), (4, 920)], "2026-11-20", "2026-12-04"),
+    ([(3, 1050), (5, 1070)], "2026-11-20", "2026-12-04"),
+    ([(4, 1050), (4, 1070)], "2026-11-20", "2026-12-04"),
+    ([(4, 1050), (5, 1070)], "2026-12-04", None),
+    ([(4, 910), (5, 1100)], "2026-12-04", None),
+    ([(3, 1300), (4, 1050)], "2026-12-03", None),
+    ([(4, 1050), (5, 1300)], "2026-12-05", None),
+    ([(3, 1300), (5, 1050)], "2026-12-03", None),
+    ([(3, 1050), (5, 1300)], "2026-12-05", None),
+    ([(4, 1300), (4, 1300)], "2026-11-20", "2026-12-04"),
+    ([], "2026-11-20", None),
+])
+def test_competing_credits_do_not_add_an_overdue_paycheck(books, credits, last_date, review):
     key = _payroll(books, [1300] * 11, first=date(2026, 7, 3))
-    _txn(books, "early_credit", "2026-12-03", -910, "Example Payroll", "wages")
-    _txn(books, "on_day_credit", "2026-12-04", -920, "Example Payroll", "wages")
+    for i, (day, amount) in enumerate(credits):
+        _txn(books, f"credit_{i}", date(2026, 12, day).isoformat(), -amount, "Example Payroll", "wages")
     result = reports.forecast(books, date(2026, 12, 5), paychecks={key: "add"})
-    assert _events(result, "paycheck") == [("2026-12-05", 1300), ("2026-12-18", 1300), ("2027-01-01", 1300)]
+    overdue = [] if credits else [("2026-12-05", 1300)]
+    assert _events(result, "paycheck") == overdue + [("2026-12-18", 1300), ("2027-01-01", 1300)]
+    assert result["expected"]["in"] == (2600 if credits else 3900)
+    source = next(s for s in result["paychecks"]["detected"] if s["key"] == key)
+    assert (source["last_date"], source.get("payday_needs_review")) == (last_date, review)
+    assert source["count"] == (12 if credits and review is None else 11)
+    assert any("check whether" in w and "Example Payroll" in w for w in result["warnings"]) == bool(review)
+
+
+def test_future_disputed_payday_is_skipped_but_earlier_missed_payday_is_not(books):
+    key = _payroll(books, [1300] * 10, first=date(2026, 7, 6))
+    _txn(books, "friday_credit", "2026-12-04", -910, "Example Payroll", "wages")
+    _txn(books, "saturday_credit", "2026-12-05", -920, "Example Payroll", "wages")
+    result = reports.forecast(books, date(2026, 12, 5), 32, paychecks={key: "add"})
+    assert _events(result, "paycheck") == [("2026-12-05", 1300), ("2026-12-21", 1300), ("2027-01-04", 1300)]
+    source = next(s for s in result["paychecks"]["detected"] if s["key"] == key)
+    assert (source["next_expected"], source["payday_needs_review"]) == ("2026-11-23", "2026-12-07")
+
+
+@pytest.mark.parametrize("step", [7, 14])
+def test_recent_disputed_payday_keeps_later_checks_after_an_expired_miss(books, step):
+    due = date(2026, 12, 4)
+    key = _payroll(books, [1300] * 10, first=due - timedelta(days=11 * step), step=step)
+    _txn(books, "early_credit", "2026-12-03", -1050, "Example Payroll", "wages")
+    _txn(books, "late_credit", "2026-12-05", -1070, "Example Payroll", "wages")
+    result = reports.forecast(books, date(2026, 12, 5), 2 * step + 1, paychecks={key: "add"})
+    assert _events(result, "paycheck") == [((due + timedelta(days=n * step)).isoformat(), 1300) for n in (1, 2)]
+    assert result["expected"]["in"] == 2600
+    source = next(s for s in result["paychecks"]["detected"] if s["key"] == key)
+    assert (source["payday_needs_review"], source["count"]) == (due.isoformat(), 10)
+    assert any(f"check whether a deposit near {due}" in warning for warning in result["warnings"])
+
+    stale = reports.forecast(books, due + timedelta(days=2 * step + 1), paychecks={key: "add"})
+    assert not any(s["key"] == key for s in stale["paychecks"]["detected"])
+
+
+@pytest.mark.parametrize(("credits", "last_date", "review"), [
+    ([(4, 1050), (4, 1070)], "2026-11-19", "2026-12-04"),
+    ([(3, 910), (4, 920)], "2026-12-04", None),
+])
+def test_one_shifted_paycheck_does_not_move_the_next_contested_payday(books, credits, last_date, review):
+    key = _payroll(books, [1300] * 10, first=date(2026, 7, 3))
+    _txn(books, "early_paycheck", "2026-11-19", -1300, "Example Payroll", "wages")
+    for i, (day, amount) in enumerate(credits):
+        _txn(books, f"credit_{i}", date(2026, 12, day).isoformat(), -amount, "Example Payroll", "wages")
+    result = reports.forecast(books, date(2026, 12, 5), paychecks={key: "add"})
+    assert _events(result, "paycheck") == [("2026-12-18", 1300), ("2027-01-01", 1300)]
+    source = next(s for s in result["paychecks"]["detected"] if s["key"] == key)
+    assert (source["last_date"], source.get("payday_needs_review"), source["count"]) == (last_date, review, 11 + (review is None))
+
+
+@pytest.mark.parametrize(("shift", "outside_window"), [(-1, -2), (3, 4)])
+def test_repeated_contested_checks_do_not_adopt_the_posting_weekday(books, shift, outside_window):
+    key = _payroll(books, [1300] * 11, first=date(2026, 7, 3))
+    for i, offset in enumerate((shift, shift, outside_window)):
+        due = date(2026, 12, 4) + timedelta(weeks=2 * i)
+        _txn(books, f"on_date_{i}", due.isoformat(), -1050, "Example Payroll", "wages")
+        _txn(books, f"shifted_{i}", (due + timedelta(days=offset)).isoformat(), -1300, "Example Payroll", "wages")
+    result = reports.forecast(books, date(2027, 1, 5), paychecks={key: "add"})
+    assert _events(result, "paycheck") == [("2027-01-15", 1300), ("2027-01-29", 1300)]
+    source = next(s for s in result["paychecks"]["detected"] if s["key"] == key)
+    assert (source["last_date"], source["count"], source.get("payday_needs_review")) == ("2027-01-01", 14, None)
+
+
+@pytest.mark.parametrize("posted", ["2026-12-17", "2026-12-21"])
+def test_lone_shift_after_resolved_contest_fills_its_payday(books, posted):
+    key = _payroll(books, [1300] * 11, first=date(2026, 7, 3))
+    _txn(books, "regular_early", "2026-12-03", -1300, "Example Payroll", "wages")
+    _txn(books, "extra_on_date", "2026-12-04", -1050, "Example Payroll", "wages")
+    _txn(books, "lone_check", posted, -910, "Example Payroll", "wages")
+    result = reports.forecast(books, date(2026, 12, 22), paychecks={key: "add"})
+    assert _events(result, "paycheck") == [("2027-01-01", 1300), ("2027-01-15", 1300)]
+    assert result["expected"]["in"] == 2600
+    source = next(s for s in result["paychecks"]["detected"] if s["key"] == key)
+    assert (source["last_date"], source["count"], source.get("payday_needs_review")) == (posted, 13, None)
+
+
+@pytest.mark.parametrize(("first", "step", "credits", "later"), [
+    (date(2026, 7, 3), 14, ["2026-12-02", "2026-12-16", "2026-12-30"], ["2027-01-13", "2027-01-27"]),
+    (date(2026, 10, 2), 7, ["2026-11-30", "2026-12-07", "2026-12-14"], ["2026-12-21", "2026-12-28"]),
+])
+def test_uncontested_paychecks_can_establish_a_new_weekday(books, first, step, credits, later):
+    regular = 11 if step == 14 else 9
+    key = _payroll(books, [1300] * regular, first=first, step=step)
+    for day, amount in zip(credits, [1300, 1300, 910 if step == 7 else 1300]):
+        _txn(books, f"credit_{day}", day, -amount, "Example Payroll", "wages")
+    result = reports.forecast(books, date.fromisoformat(credits[-1]), 2 * step + 1, paychecks={key: "add"})
+    assert _events(result, "paycheck") == [(day, 1300) for day in later]
+    source = next(s for s in result["paychecks"]["detected"] if s["key"] == key)
+    assert (source["last_date"], source["count"]) == (credits[-1], regular + 3)
+
+
+@pytest.mark.parametrize(("credits", "last_day", "review"), [
+    ([(3, 950), (5, 910)], 5, None),
+    ([(4, 950), (5, 910)], 5, None),
+    ([(3, 640), (4, 670)], 4, None),
+    ([(3, 640), (5, 670)], None, "2026-12-04"),
+])
+def test_competing_credits_use_the_established_amount_after_a_pay_cut(books, credits, last_day, review):
+    key = _payroll(books, [1300] * 8 + [910] * 3, first=date(2026, 7, 3))
+    for i, (day, amount) in enumerate(credits):
+        _txn(books, f"credit_{i}", date(2026, 12, day).isoformat(), -amount, "Example Payroll", "wages")
+    result = reports.forecast(books, date(2026, 12, 5), paychecks={key: "add"})
+    assert _events(result, "paycheck") == [("2026-12-18", 910), ("2027-01-01", 910)]
+    source = next(s for s in result["paychecks"]["detected"] if s["key"] == key)
+    last_date = date(2026, 12, last_day).isoformat() if last_day else "2026-11-20"
+    assert (source["last_date"], source.get("payday_needs_review"), source["count"]) == (last_date, review, 11 + bool(last_day))
+
+
+@pytest.mark.parametrize("nov", ["2026-11-27", "2026-11-30"])
+@pytest.mark.parametrize("day", ["2026-12-30", "2026-12-31"])
+def test_competing_month_end_credits_keep_the_calendar_anchor(books, nov, day):
+    for i, (posted, amount) in enumerate([
+        ("2026-07-31", 1300), ("2026-08-31", 1300), ("2026-09-30", 1300),
+        ("2026-10-31", 1300), (nov, 1300), (day, 1050), ("2027-01-01", 1070),
+    ]):
+        _txn(books, f"month_end_{i}", posted, -amount, "Example Payroll", "wages")
+    key = "acc_chk|USD|example payroll"
+    result = reports.forecast(books, date(2027, 1, 1), 60, paychecks={key: "add"})
+    assert _events(result, "paycheck") == [("2027-01-31", 1300), ("2027-02-28", 1300)]
+    source = next(s for s in result["paychecks"]["detected"] if s["key"] == key)
+    assert source["anchor_day"] == 31
+    assert source.get("payday_needs_review") == ("2026-12-31" if day.endswith("30") else None)
 
 
 def test_a_delayed_regular_paycheck_and_an_extra_do_not_fill_the_same_cycle(books):
@@ -113,8 +250,10 @@ def test_a_delayed_regular_paycheck_and_an_extra_do_not_fill_the_same_cycle(book
     # Nov 13 really was short. The Nov 27 credit is separate from payroll, which arrived Monday instead of Friday.
     _txn(books, "monday_paycheck", "2026-11-30", -1300, "Example Payroll", "wages")
     result = reports.forecast(books, date(2026, 12, 1), paychecks={key: "add"})
-    assert _events(result, "paycheck") == [("2026-12-14", 1300), ("2026-12-28", 1300)]
+    assert _events(result, "paycheck") == [("2026-12-11", 1300), ("2026-12-25", 1300)]
     assert result["expected"]["in"] == 2600
+    source = next(s for s in result["paychecks"]["detected"] if s["key"] == key)
+    assert (source["last_date"], source["count"]) == ("2026-11-30", 10)
 
 
 @pytest.mark.parametrize(("posted", "today", "events", "total"), [
@@ -138,8 +277,10 @@ def test_a_holiday_shift_does_not_make_the_next_off_cycle_credit_a_paycheck(book
         _txn(books, "holiday_credit", "2026-11-26", -1250, "Example Payroll", "wages")
     _txn(books, "extra_credit", "2026-12-03", -910, "Example Payroll", "wages")
     result = reports.forecast(books, date(2026, 12, 4), 14, paychecks={key: "add"})
-    assert _events(result, "paycheck") == [("2026-12-04", 1300), ("2026-12-10", 1300), ("2026-12-17", 1300)]
-    assert result["expected"]["in"] == 3900
+    later = ["2026-12-11"] if extra_on_payday else ["2026-12-10", "2026-12-17"]
+    assert _events(result, "paycheck") == [(day, 1300) for day in ["2026-12-04", *later]]
+    source = next(s for s in result["paychecks"]["detected"] if s["key"] == key)
+    assert (source["last_date"], source["count"]) == ("2026-11-26", 9)
 
     for day, amount in [("2026-12-04", 1300), ("2026-12-11", 1300), ("2026-12-18", 910), ("2026-12-25", 910)]:
         _txn(books, f"pay_{day}", day, -amount, "Example Payroll", "wages")
@@ -221,7 +362,7 @@ def test_large_deposit_warns_across_the_payday_window(books, due, posted):
     source = next(s for s in result["paychecks"]["detected"] if s["key"] == key)
     assert source["last_date"] == (due - timedelta(weeks=2)).isoformat()
     assert source["payday_needs_review"] == due.isoformat()
-    assert any(f"check whether the large deposit near {due}" in warning for warning in result["warnings"])
+    assert any(f"check whether a deposit near {due}" in warning for warning in result["warnings"])
 
 
 def test_manual_source_can_include_or_ignore_outliers_without_duplicate_events(books):
