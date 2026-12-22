@@ -456,11 +456,14 @@ MANUAL_FLAGS = (  # (flag, field, type, help)
                                               "(carfax.com/value's own list; default good)"),
     ("--address", "address", str, "property: street, city, state and ZIP (Redfin values it)"),
     ("--loan", "linked_loan_id", int, "vehicles / property: the id of the manual loan it's financed by (its equity)"),
+    ("--synced-loan", "linked_account_id", str, "vehicles / property: the account_id of the synced loan or mortgage it's "
+                                                "financed by (its equity); takes the place of --loan, and the other way "
+                                                "round"),
     ("--as-of", "balance_as_of", str, "YYYY-MM-DD the balance was true (default: today)"),
 )
 CLEARABLE = ("institution", "subtype", "credit_limit", "interest_rate", "original_amount", "monthly_payment",
              "match_pattern", "vehicle_make", "vehicle_model", "vehicle_year", "vin", "vehicle_trim", "mileage",
-             "zip_code", "address", "vehicle_condition", "linked_loan_id")
+             "zip_code", "address", "vehicle_condition", "linked_loan_id", "linked_account_id")
 
 
 def _manual_fields(args) -> dict:
@@ -524,6 +527,7 @@ def cmd_manual_list(args) -> int:
     with db.connect() as conn:
         s = manual.summary(conn, date.today(), include_archived=args.archived)
         cur = db.display_currency(conn)
+        synced = manual.synced_loans(conn)
     if args.json:
         emit_json(s)
         return 0
@@ -534,6 +538,11 @@ def cmd_manual_list(args) -> int:
         emit(_manual_line(m))
     emit(f"manual assets {report.money(s['assets'], currency=cur)}, liabilities {report.money(s['debts'], currency=cur)}, "
          f"net {report.money(s['net'], currency=cur)}")
+    if synced and any(m["kind"] in manual.VALUE_KINDS for m in s["accounts"]):
+        emit("synced loans a car or home can be linked to:")
+        for x in synced:
+            owed = "no balance" if x["balance"] is None else report.money(x["balance"], currency=x["currency"])
+            emit(f"  {x['name']} ({x['institution']})  {owed}  --synced-loan {x['id']}")
     return 0
 
 

@@ -47,6 +47,7 @@ def dump(conn, tables=V1_TABLES):
     every value it had)."""
     added = {(t, c) for t, c, _ in db.ADDED_COLUMNS + db.TASK18_COLUMNS}  # TASK-18: transactions.source ... too
     added |= {("goals", "icon"), ("goals", "colour")}  # v17 appearance does not alter original goal values
+    added |= {("manual_accounts", "linked_account_id")}  # v31 (synced loan): NULL on every old row
     # v22 fills a missing transaction currency from its account (else the display currency); test_currency_v22 checks
     # that fill exactly, so the historical row comparison ignores the one column it changes.
     added |= {("transactions", "iso_currency")}
@@ -293,7 +294,8 @@ def test_upgrade_from_v3_keeps_every_row_and_adds_manual_tables(data_dir):
          "vin", "vehicle_trim", "mileage", "mileage_as_of", "zip_code", "address", "vin_decoded", "value_source",  # v7
          "vehicle_condition",  # v8
          "linked_loan_id",  # v9
-         "currency"],  # v22
+         "currency",  # v22
+         "linked_account_id"],  # v31
         ["id"])
     assert columns(conn, "manual_balance_history") == (["manual_account_id", "date", "balance"],
                                                        ["manual_account_id", "date"])
@@ -522,8 +524,8 @@ def test_upgrade_from_v6_adds_valuation(data_dir):
     assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
     assert dump(conn, V6_TABLES) == before                          # every old value kept
     cols = [r["name"] for r in conn.execute("PRAGMA table_info(manual_accounts)")]
-    assert cols[-11:] == ["vin", "vehicle_trim", "mileage", "mileage_as_of", "zip_code", "address", "vin_decoded",
-                          "value_source", "vehicle_condition", "linked_loan_id", "currency"]
+    assert cols[-12:] == ["vin", "vehicle_trim", "mileage", "mileage_as_of", "zip_code", "address", "vin_decoded",
+                          "value_source", "vehicle_condition", "linked_loan_id", "currency", "linked_account_id"]
     # an upgraded table is the same as a new one (the columns were added at the end of the CREATE TABLE too)
     fresh = sqlite3.connect(":memory:")
     fresh.executescript(db.SCHEMA)
@@ -847,7 +849,7 @@ def test_upgrade_from_v23_adds_categories_colour_and_keeps_every_row(data_dir):
     assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == 23
 
     conn = db.connect(path)
-    assert db.SCHEMA_VERSION == 30 and conn.execute("PRAGMA user_version").fetchone()[0] == 30
+    assert db.SCHEMA_VERSION == 31 and conn.execute("PRAGMA user_version").fetchone()[0] == 31
     cols = [r[1] for r in conn.execute("PRAGMA table_info(categories)")]
     assert cols[-1] == "colour" and cols.count("colour") == 1
     assert next(r[2:] for r in conn.execute("PRAGMA table_info(categories)") if r[1] == "colour")[:1] == ("TEXT",)
@@ -859,6 +861,9 @@ def test_upgrade_from_v23_adds_categories_colour_and_keeps_every_row(data_dir):
         got = [tuple(r) for r in conn.execute(f"SELECT * FROM {t} ORDER BY rowid")]
         if t == "settings":                                         # nothing is written by the step itself
             got = [r for r in got if r in before[t]]
+        if t == "manual_accounts":                                  # v31 (synced loan) adds one column, NULL on every row
+            assert {r[-1] for r in got} == {None}
+            got = [r[:-1] for r in got]
         assert got == before[t], t
     fresh = db.connect(path.parent / "fresh.db")
     assert _shape(conn) == _shape(fresh)                            # an upgraded database is a new one plus its rows

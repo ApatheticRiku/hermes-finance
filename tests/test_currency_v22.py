@@ -51,8 +51,8 @@ def test_v21_to_v22_keeps_every_row_and_fills_only_missing_codes(tmp_path):
     assert {t: len(rows) for t, rows in after.items()} == {t: len(rows) for t, rows in before.items()}
     assert {t: [r[0] for r in after[t]] for t in after} == {t: [r[0] for r in before[t]] for t in before}
 
-    # manual_accounts.currency is the last column, added at the end so an upgraded table matches a fresh one
-    assert [r[1] for r in conn.execute("PRAGMA table_info(manual_accounts)")][-1] == "currency"
+    # manual_accounts.currency was added at the end (only v31's column follows), so an upgraded table matches a fresh one
+    assert [r[1] for r in conn.execute("PRAGMA table_info(manual_accounts)")][-2:] == ["currency", "linked_account_id"]
     assert [r[0] for r in conn.execute("SELECT currency FROM manual_accounts")] == ["USD"]
 
     codes = dict(conn.execute("SELECT transaction_id, iso_currency FROM transactions"))

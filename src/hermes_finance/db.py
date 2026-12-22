@@ -17,7 +17,7 @@ from pathlib import Path
 
 from . import caticons, config
 
-SCHEMA_VERSION = 30  # 2: balance_snapshots; 3: ai_runs, ai_run_groups, ai_reviews;
+SCHEMA_VERSION = 31  # 2: balance_snapshots; 3: ai_runs, ai_run_groups, ai_reviews;
                      # 4: manual_accounts, manual_balance_history, loan_payments, holding_snapshots;
                      # 5: institutions, security_logos; 6: settings;
                      # 7: manual_accounts vin..value_source, asset_valuations, vin_decodes, api_usage, api_calls;
@@ -69,6 +69,10 @@ SCHEMA_VERSION = 30  # 2: balance_snapshots; 3: ai_runs, ai_run_groups, ai_revie
                      #    completion a row belongs to (SHA-256 of its public token). It is not binding data — it can
                      #    answer nothing — but it is what makes the "Plaid may have used a slot" count one per
                      #    completion when a question is submitted, declined, lapses or is retried. No data step.
+                     # 29 (Enable Banking): ais_accounts; the provider / source CHECKs gain 'enablebanking'
+                     # 30 (Enable Banking): ais_balance_state, the day each stored balance was true
+                     # 31 (synced loan, issue #67): manual_accounts.linked_account_id (_v31_synced_loan), the synced
+                     #    loan a car or home is financed by. NULL on every existing row: the upgrade links nothing.
 
 # link_attempts.outcome (documented here, never inside the stored CREATE text: a fresh and an upgraded database must
 # have byte-identical sqlite_master rows — tests/test_schema_v25_pdf.py compares them):
@@ -348,7 +352,7 @@ CREATE TABLE IF NOT EXISTS manual_accounts (
                                               -- vehicle / property: the manual loan it's financed by (its equity)
     -- v22 (multi-currency)
     currency        TEXT                      -- ISO 4217 code, or a provider's custom id; NULL reads as the display currency
-);
+, linked_account_id TEXT);
 
 -- Balance of a manual account over time: the entered balance on its balance_as_of day, plus (loans) the
 -- balance after each applied payment on the payment's day. Net worth history reads these.
@@ -1036,6 +1040,17 @@ def _v30_ais_balances(conn: sqlite3.Connection) -> None:
                     FROM ais_accounts a LEFT JOIN balance_snapshots b USING(account_id) GROUP BY a.account_id""")
 
 
+def _v31_synced_loan(conn: sqlite3.Connection) -> None:
+    """v30 -> v31 (issue #67): manual_accounts.linked_account_id, the accounts.account_id of the synced loan a vehicle /
+    property is financed by. At most one of it and linked_loan_id is set (manual.py). No foreign key: the link outlives
+    a removed connection, so it works again when the account comes back. The upgrade links nothing.
+
+    ALTER TABLE leaves its text after the last column's comment, which is why the CREATE TABLE above ends the way it
+    does: a fresh and an upgraded database keep byte-identical sqlite_master rows."""
+    if "linked_account_id" not in {r[1] for r in conn.execute("PRAGMA table_info(manual_accounts)")}:
+        conn.execute("ALTER TABLE manual_accounts ADD COLUMN linked_account_id TEXT")
+
+
 def ais_balance_state(conn: sqlite3.Connection) -> dict:
     """Non-secret observation metadata shared by dashboard, forecasts and read-only tools."""
     version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -1052,6 +1067,19 @@ def ais_balance_state(conn: sqlite3.Connection) -> dict:
     return {aid: {"booked_as_of": booked, "available_as_of": available,
                   "retained_booked": bool(rb), "retained_available": bool(ra)}
             for aid, booked, available, rb, ra in rows}
+
+
+def ais_unshared(conn: sqlite3.Connection) -> set[str]:
+    """The Enable Banking accounts the current consent leaves out: their uid is empty, so no sync can refresh them. The
+    row and its last balance stay for history. Plaid and SimpleFIN accounts have no ais_accounts row: never in here.
+
+    A read-only connection reads uid and access_token as NULL (HIDDEN_COLUMNS), so it can't tell and gets an empty set.
+    ais_balance_state still says there that the balance of such an account is carried forward."""
+    if conn.execute("PRAGMA user_version").fetchone()[0] < 29:   # not upgraded yet: no such table
+        return set()
+    return {r[0] for r in conn.execute("""SELECT s.account_id FROM ais_accounts s JOIN accounts a USING(account_id)
+                                          JOIN items i USING(item_id)
+                                          WHERE s.uid IS NULL AND i.access_token IS NOT NULL""")}
 
 
 def init_schema(conn: sqlite3.Connection) -> None:
@@ -1105,6 +1133,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
         _v29_enablebanking(conn)
         if before < 30:
             _v30_ais_balances(conn)
+        _v31_synced_loan(conn)   # idempotent
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 

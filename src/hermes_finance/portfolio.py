@@ -302,11 +302,12 @@ def debt(conn: sqlite3.Connection, today: date) -> dict[str, Any]:
         observation = observations.get(a["account_id"], {})
         bal = _r(a["current_balance"] or 0.0)
         currency = (a["iso_currency"] or "").strip().upper() or display
+        due = manual.read_date(l["next_payment_due_date"]) if l else None
         base = {"id": a["account_id"], "manual": False, "name": a["name"], "official_name": a["official_name"],
                 "institution": a["institution_name"], "institution_id": a["institution_id"], "mask": a["mask"],
                 "balance": bal, "currency": currency, "counted": currency == display,
                 "apr": l["interest_rate"] if l else None,
-                "due_date": l["next_payment_due_date"] if l else None, "updated_at": a["updated_at"]}
+                "due_date": due.isoformat() if due else None, "updated_at": a["updated_at"]}
         if a["type"] == "credit":
             lim = a["credit_limit"]
             cards.append({**base, "limit": lim, "util": _r(bal / lim * 100) if lim else None,
@@ -316,9 +317,7 @@ def debt(conn: sqlite3.Connection, today: date) -> dict[str, Any]:
             key = _loan_key(a["subtype"])
             loans.append({**base, "subtype": key, "type_label": LOAN_LABELS[key], "monthly_payment": monthly,
                           "original_amount": None, "paid_pct": None, "paid_off": round(bal * 100) <= 0,
-                          "payoff": manual.payoff(bal, base["apr"], monthly,
-                                                  date.fromisoformat(base["due_date"]) if base["due_date"]
-                                                  else manual.add_one_month(today)),
+                          "payoff": manual.payoff(bal, base["apr"], monthly, due or manual.add_one_month(today)),
                           "next_payment": base["due_date"], "last_payment": None, "payments": [], "history": [],
                           "match_pattern": None, "balance_as_of": observation.get("booked_as_of"),
                           "stale": observation.get("retained_booked", False)})

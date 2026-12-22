@@ -311,6 +311,23 @@ def items(conn, item_id=None):
                                        "AND removed_at IS NULL AND (? IS NULL OR item_id=?)", (item_id, item_id))]
 
 
+def expired(conn):
+    """The accounts whose consent has run out, by sync()'s rule: at the deadline or past it, and one that can't be read
+    counts too, because sync() refuses it. Worked out from the clock on each read, so it holds before any sync has run.
+    A consent gives every account it shares the same deadline. Plaid and SimpleFIN accounts are never in here."""
+    if conn.execute("PRAGMA user_version").fetchone()[0] < 29:   # not upgraded yet: no such table
+        return set()
+    now, out = datetime.now(timezone.utc), set()
+    for account_id, until in conn.execute("SELECT account_id, valid_until FROM ais_accounts"):
+        try:
+            over = instant(until) <= now
+        except (Error, TypeError, ValueError, OverflowError):
+            over = True
+        if over:
+            out.add(account_id)
+    return out
+
+
 def sync(conn, item):
     accounts = conn.execute("SELECT a.*, s.uid, s.valid_until, s.revision FROM accounts a JOIN ais_accounts s USING(account_id) "
                             "WHERE a.item_id=? AND s.uid IS NOT NULL", (item,)).fetchall()

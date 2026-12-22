@@ -53,6 +53,8 @@ def test_v24_upgrades_to_v25_and_keeps_every_row(tmp_path):
     after = _rows(conn)
     assert after.pop("ais_accounts") == []
     assert after.pop("ais_balance_state") == []
+    assert {r[-1] for r in after["manual_accounts"]} == {None}   # v31 (synced loan) adds one column, NULL on every row
+    after["manual_accounts"] = [r[:-1] for r in after["manual_accounts"]]
     assert after == before                       # every table, every row, every id: the rebuild keeps them
     assert conn.execute("SELECT COUNT(*) FROM pdf_templates").fetchone()[0] == 0
     assert conn.execute("SELECT kind FROM imports").fetchone()[0] == "csv"

@@ -245,7 +245,7 @@ def generate(path: Path, today: date, seed: int = 0, salt: int = 0) -> None:
     if seed or salt:
         demo_data.build = lambda conn, today=None, seed_=None: real(conn, today, seed=GENERATOR_SEED + 101 * seed + 1009 * salt)
     try:
-        gate_dbs.build(KIND, path, today)
+        gate_dbs.build(KIND, path, today, synced_loans=False)   # add_mortgage is the demo's own
     finally:
         demo_data.build = real
     from hermes_finance import db
@@ -295,6 +295,43 @@ def _money_text(text: str | None, k: float = MONEY_SCALE) -> str | None:
         v *= k
         return f"{m.group(1)}${v / 1000:,.0f}K" if m.group(3) else f"{m.group(1)}${v:,.{2 if '.' in m.group(2) else 0}f}"
     return re.sub(r"([+-]?)\$([0-9][0-9,]*(?:\.[0-9]+)?)(K?)", one, text)
+
+
+def add_mortgage(conn: sqlite3.Connection, today: date) -> int:
+    """A synced mortgage at a connected bank, linked to the demo's second property, so its page shows equity from the
+    bank's own balance (issue #67). The generator has no synced loan. It gets a balance on every day the other accounts
+    have one (run after extend_history) from the home's first value on, so the net worth line never shows the debt
+    without the home, and one payment lower each month. The demo's saved Custom net worth leaves the home out, so it
+    leaves out its mortgage too. Added before the rename map and the scaling, so both cover it. Returns how many
+    balances were added."""
+    from hermes_finance import insights
+    acc, rate, payment = "acc_demo_mortgage", 5.5, 2385.0
+    first_of_month = today.replace(day=1)
+    due = (first_of_month + timedelta(days=32)).replace(day=1)
+    at = conn.execute("SELECT MAX(updated_at) FROM accounts").fetchone()[0]
+    item = conn.execute("SELECT item_id FROM items WHERE removed_at IS NULL AND status = 'active' AND provider = 'plaid' "
+                        "ORDER BY created_at DESC, item_id LIMIT 1").fetchone()[0]
+    home = conn.execute("SELECT id FROM manual_accounts WHERE kind = 'property' ORDER BY id LIMIT 1 OFFSET 1").fetchone()[0]
+    first_value = estimate_history("property", 1.0, today)[0][0].isoformat()
+    days = [first_value] + [r[0] for r in conn.execute("SELECT DISTINCT date FROM balance_snapshots WHERE date > ? "
+                                                       "ORDER BY date", (first_value,))]
+    balance, month, rows = 352400.0, days[0][:7], []
+    for day in days:
+        if day[:7] != month:
+            balance, month = round(balance * (1 + rate / 1200) - payment, 2), day[:7]
+        rows.append((acc, day, balance, "USD"))
+    with conn:
+        conn.execute("INSERT INTO accounts (account_id, item_id, name, mask, type, subtype, current_balance, iso_currency, "
+                     "updated_at) VALUES (?, ?, 'Synthetic Mortgage', '8841', 'loan', 'mortgage', ?, 'USD', ?)",
+                     (acc, item, balance, at))
+        conn.execute("INSERT INTO liabilities (account_id, kind, item_id, minimum_payment_amount, next_payment_due_date, "
+                     "last_payment_amount, last_payment_date, interest_rate, updated_at) "
+                     "VALUES (?, 'mortgage', ?, ?, ?, ?, ?, ?, ?)",
+                     (acc, item, payment, due.isoformat(), payment, first_of_month.isoformat(), rate, at))
+        conn.executemany("INSERT INTO balance_snapshots (account_id, date, current, iso_currency) VALUES (?, ?, ?, ?)", rows)
+        conn.execute("UPDATE manual_accounts SET linked_account_id = ? WHERE id = ?", (acc, home))
+    insights.save_networth_excluded(conn, [*insights.networth_excluded(conn), acc])
+    return len(rows)
 
 
 def sanitize_db(conn: sqlite3.Connection, today: date, now: datetime, tmp_paths: dict[str, str]) -> dict[str, int]:
@@ -453,6 +490,7 @@ ACCOUNT_NAMES = {   # (type, subtype) of a Plaid account, or a manual account's 
     ("depository", "savings"): ["High-Yield Savings", "Emergency Vault"],
     ("investment", "brokerage"): ["Brokerage", "Robo Portfolio"],
     ("credit", "credit card"): ["Cashback Card", "Travel Rewards Card", "Double Rewards Card"],
+    ("loan", "mortgage"): ["Home Mortgage"],
     "credit_card": ["Premium Card", "Store Card"], "loan": ["Auto Loan", "Personal Loan"],
     "investment": ["Employer 401(k)"],
     "bank": ["Cash Account"], "other_asset": ["Collectibles"], "other_liability": ["Family Loan"],
@@ -1254,6 +1292,7 @@ def build(out: Path, today: date, keep: Path | None = None, seed: int = 0, salt:
         conn = hdb.connect(db_path)
         paid = pay_late_bills(conn, db_path, today)
         history = extend_history(conn, today)
+        add_mortgage(conn, today)
         rename = RenameMap(conn, tmp_paths)   # read from the generated DB, before anything else is changed
         scaled = sanitize_db(conn, today, now, tmp_paths)
         bank_logos = apply_bank_logos(conn, rename)

@@ -111,7 +111,10 @@ def test_v20_upgrade_keeps_every_row_and_proves_the_new_constraints(data_dir):
     conn = db.connect(path)
 
     assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
-    assert dump(conn) == before                         # every column, every row, byte for byte
+    after = dump(conn)
+    assert {r[-1] for r in after["manual_accounts"]} == {None}   # v31 (synced loan) adds one column, NULL on every row
+    after["manual_accounts"] = [r[:-1] for r in after["manual_accounts"]]
+    assert after == before                              # every column, every row, byte for byte
     # items.provider: existing Items are Plaid's; only the two providers are allowed
     assert rows(conn, "SELECT item_id, provider FROM items") == [("item_a", "plaid")]
     with pytest.raises(sqlite3.IntegrityError):
