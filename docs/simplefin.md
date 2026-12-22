@@ -39,7 +39,9 @@ source (see [Duplicates](#duplicates-and-picking-a-source)).
 ## What is imported
 
 - **Accounts:** name, last four when the name ends with them, balance, available balance and currency. The connection
-  name (from SimpleFIN's `connections`) is the bank's name.
+  name (from SimpleFIN's `connections`) is the bank's name. A provider that sends no connections, such as Endute, names
+  the bank on each account instead (`org`), and the app groups the accounts by that. Accounts an earlier version listed
+  under one *SimpleFIN* bank move to their own banks at the next sync. Their history, categories and settings stay.
 - **Transactions:** posted and pending rows, with the description, payee and date. SimpleFIN's amount is positive for
   money in; the app stores its own Plaid sign (positive is money out), so the two providers agree everywhere.
 - **No holdings and no liability detail.** The Bridge may send holdings for an investment account; the app keeps the
