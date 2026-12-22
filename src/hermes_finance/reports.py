@@ -812,34 +812,50 @@ def _next_payday(last: date, cadence: str, anchor: int | None) -> date:
             else last + timedelta(days=insights.NOMINAL_DAYS[cadence]))
 
 
+def _paycheck_posting_window(due: date) -> tuple[date, date]:
+    """One day each way, including intervening weekend days."""
+    day = timedelta(days=1)
+    first, end = due - day, due + day
+    while first.weekday() >= 5:
+        first -= day
+    while end.weekday() >= 5:
+        end += day
+    return first, end
+
+
 def _include_changed_paychecks(history: list[tuple[date, float]], core: list[tuple[date, float]],
-                               cadence: str, anchor: int | None) -> list[tuple[date, float]]:
-    """An open payday can be filled by a plausible paycheck amount without moving the regular schedule."""
+                               cadence: str, anchor: int | None) -> list[tuple[date, float, date]]:
+    """Return (posted date, amount, scheduled payday) for accepted checks."""
+    kept = [(day, amount, day) for day, amount in core]
     if len(history) == len(core):
-        return core
+        return kept
     days = sorted({d for d, _ in core})  # multiple credits on one date still describe a single payday
     if cadence in billcal.STEP_MONTHS and (anchor is None or anchor != insights._month_anchor(days)):
-        return core
+        return kept
     usual = statistics.median(a for _, a in core[-3:])
     step = insights.NOMINAL_DAYS[cadence]
     min_gap = insights.CADENCE_RANGE[cadence][0]
     by_day: dict[date, list[float]] = defaultdict(list)
     for day, amount in history:
         by_day[day].append(amount)
-    kept = list(core)
+    day_step = timedelta(days=1)
+    latest_due = history[-1][0] + 3 * day_step
     for previous, last, following in zip(days, days[1:], (*days[2:], None)):
         # A shifted check alone doesn't establish a new weekday. Wait for another check on that schedule.
         if anchor is None and (last - previous).days % step:
             continue
         due = _next_payday(last, cadence, anchor)
-        while due <= history[-1][0] and (following is None or due < following):
+        while due <= latest_due and (following is None or due < following):
             # If the next regular check is too close for a separate cycle, don't count both credits.
             if following is not None and (following - due).days < min_gap:
                 break
-            # Use a short sample so a long history cannot make one outsized bonus look stable.
-            plausible = [a for a in by_day.get(due, []) if insights._stable([usual, usual, a])]
+            posted, end = _paycheck_posting_window(due)
+            plausible = []
+            while posted <= end:
+                plausible.extend((posted, a, due) for a in by_day.get(posted, ()) if insights._stable([usual, usual, a]))
+                posted += day_step
             if len(plausible) == 1:
-                kept.append((due, plausible[0]))
+                kept.append(plausible[0])
             due = _next_payday(due, cadence, anchor)
     return sorted(kept)
 
@@ -849,8 +865,8 @@ def detected_paychecks(conn: sqlite3.Connection, today: date,
                        overrides: Mapping[str, bool] | None = None) -> dict[str, Any]:
     """Recurring income deposits that look like a paycheck, one candidate per source. A paycheck is a candidate only
     for the forecast once the owner answers it (q5): `answer` is the saved "add" / "omit", else None. Until then it is
-    not in the line. Amounts are positive medians of the last three deposits; `next_expected` is the last deposit
-    plus the detected cadence."""
+    not in the line. Amounts are positive medians of the last three accepted checks; `next_expected` follows the
+    detected pay schedule even when a restored check posts a day early or late."""
     display = display_currency(conn)
     answers = dict(answers or {})
     overrides = overrides or {}
@@ -897,19 +913,22 @@ def detected_paychecks(conn: sqlite3.Connection, today: date,
         # Don't re-infer the monthly anchor from restored checks: short months can hide the true anchor day.
         anchor = insights._month_anchor([d for d, _ in regular]) if cadence in billcal.STEP_MONTHS else None
         kept = _include_changed_paychecks(history, regular, cadence, anchor)
-        last, received = kept[-1]
-        amount = _r(statistics.median(a for _, a in kept[-3:]))
+        last, received, payday = kept[-1]
+        amount = _r(statistics.median(a for _, a, _ in kept[-3:]))
         large_days = {d for d, a in history if d > last and a > amount}
         step = insights.NOMINAL_DAYS[cadence]
-        nxt = _next_payday(last, cadence, anchor)
+        nxt = _next_payday(payday, cadence, anchor)
         review = None
         upper = max(a for _, a in regular)
         # A restored high outlier is ambiguous until another payday lifts the estimate above regular pay.
         if received > upper >= amount:
-            review = last.isoformat()
-        # shortcut: a large deposit within two days could include payroll; add per-cycle confirmation if users need
-        # to resolve this in place. Omit the disputed cycle, but don't silently mark it paid or change the cadence.
-        while any(abs((d - nxt).days) <= 2 for d in large_days):
+            review = payday.isoformat()
+        # shortcut: a large deposit near payday could include payroll; add per-cycle confirmation if users need
+        # to resolve this in place. Keep the two-day warning window as well as the normal posting window.
+        while large_days:
+            first, end = _paycheck_posting_window(nxt)
+            if not any(first <= d <= end or abs((d - nxt).days) <= 2 for d in large_days):
+                break
             review = nxt.isoformat()
             nxt = billcal._cycle(nxt, cadence, 1, anchor or nxt.day)
         if (today - nxt).days > step:   # missed a whole extra cycle: it stopped

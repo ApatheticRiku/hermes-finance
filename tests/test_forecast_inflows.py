@@ -87,6 +87,27 @@ def test_on_schedule_amount_changes_count_even_with_a_separate_bonus(books):
     assert result["expected"]["in"] == 1820
 
 
+@pytest.mark.parametrize("posted", ["2026-12-03", "2026-12-05", "2026-12-07"])
+@pytest.mark.parametrize(("preceding", "amount", "total"), [(1300, 1300, 2600), (910, 910, 1820)])
+def test_shifted_pay_amount_counts_without_moving_payday(books, posted, preceding, amount, total):
+    key = _payroll(books, [1300] * 10 + [preceding], first=date(2026, 7, 3))
+    _txn(books, "shifted_check", posted, -910, "Example Payroll", "wages")
+    result = reports.forecast(books, max(date(2026, 12, 5), date.fromisoformat(posted)), paychecks={key: "add"})
+    assert _events(result, "paycheck") == [("2026-12-18", amount), ("2027-01-01", amount)]
+    assert result["expected"]["in"] == total
+    source = next(s for s in result["paychecks"]["detected"] if s["key"] == key)
+    assert (source["last_date"], source["next_expected"], source.get("payday_needs_review")) == (
+        posted, "2026-12-18", None)
+
+
+def test_competing_amount_changes_do_not_fill_a_payday(books):
+    key = _payroll(books, [1300] * 11, first=date(2026, 7, 3))
+    _txn(books, "early_credit", "2026-12-03", -910, "Example Payroll", "wages")
+    _txn(books, "on_day_credit", "2026-12-04", -920, "Example Payroll", "wages")
+    result = reports.forecast(books, date(2026, 12, 5), paychecks={key: "add"})
+    assert _events(result, "paycheck") == [("2026-12-05", 1300), ("2026-12-18", 1300), ("2027-01-01", 1300)]
+
+
 def test_a_delayed_regular_paycheck_and_an_extra_do_not_fill_the_same_cycle(books):
     key = _payroll(books, [1300] * 8 + [910, 910], first=date(2026, 7, 24))
     # Nov 13 really was short. The Nov 27 credit is separate from payroll, which arrived Monday instead of Friday.
@@ -129,9 +150,10 @@ def test_a_holiday_shift_does_not_make_the_next_off_cycle_credit_a_paycheck(book
     assert result["expected"]["in"] == 1820
 
 
-def test_a_raise_on_a_short_months_last_day_preserves_the_month_end_schedule(books):
+@pytest.mark.parametrize(("nov", "dec"), [("2026-11-30", "2026-12-31"), ("2026-11-27", "2027-01-01")])
+def test_a_raise_on_a_short_months_last_day_preserves_the_month_end_schedule(books, nov, dec):
     for day, amount in [("2026-08-31", 1300), ("2026-09-30", 1300), ("2026-10-31", 1300),
-                        ("2026-11-30", 1690), ("2026-12-31", 1690)]:
+                        (nov, 1690), (dec, 1690)]:
         _txn(books, f"pay_{day}", day, -amount, "Example Payroll", "wages")
     key = "acc_chk|USD|example payroll"
     result = reports.forecast(books, date(2027, 1, 1), 60, paychecks={key: "add"})
@@ -183,6 +205,23 @@ def test_large_deposit_near_payday_flags_only_that_cycle(books, posted, forecast
     resolved = reports.forecast(books, TODAY, paychecks={key: "add"})
     assert "payday_needs_review" not in next(s for s in resolved["paychecks"]["detected"] if s["key"] == key)
     assert _events(resolved, "paycheck") == [("2026-11-26", 1300), ("2026-12-10", 1300)]
+
+
+@pytest.mark.parametrize(("due", "posted"), [
+    (date(2026, 12, 4), "2026-12-07"),  # Friday's payday could post the following Monday.
+    (date(2026, 12, 7), "2026-12-04"),  # Monday's payday could post the preceding Friday.
+    (date(2026, 12, 8), "2026-12-10"),  # Preserve the existing two-calendar-day warning.
+])
+def test_large_deposit_warns_across_the_payday_window(books, due, posted):
+    key = _payroll(books, [1300] * 11, first=due - timedelta(weeks=22))
+    _txn(books, "large_deposit", posted, -5000, "Example Payroll", "wages")
+    result = reports.forecast(books, max(due, date.fromisoformat(posted)), paychecks={key: "add"})
+    assert _events(result, "paycheck") == [((due + timedelta(weeks=w)).isoformat(), 1300) for w in (2, 4)]
+    assert result["expected"]["in"] == 2600
+    source = next(s for s in result["paychecks"]["detected"] if s["key"] == key)
+    assert source["last_date"] == (due - timedelta(weeks=2)).isoformat()
+    assert source["payday_needs_review"] == due.isoformat()
+    assert any(f"check whether the large deposit near {due}" in warning for warning in result["warnings"])
 
 
 def test_manual_source_can_include_or_ignore_outliers_without_duplicate_events(books):
