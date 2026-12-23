@@ -723,7 +723,8 @@ The Reports pages are drawn from one module, `src/hermes_finance/reports.py`, on
   merchant. Under **Manage inflows**, select a merchant and account to use it as a paycheck, and leave **Exclude
   outliers** on to estimate regular pay without exceptional deposits. The forecast still needs enough history to
   infer a cadence; choosing a merchant does not change any transaction. A single plausible deposit on a regular payday
-  or up to one business day early or late can count as a paycheck without moving future paydays. Forecast estimates
+  or up to one business day early or late can count as a paycheck without moving future paydays. A much smaller check
+  can still count if it posts on the scheduled date with no competing deposit nearby. Forecast estimates
   the amount from the median of the last three checks, so an isolated short check need not lower future pay and a
   sustained change can update it. When credits compete, Forecast looks for one deposit matching the usual paycheck
   amount or, failing that, a sole on-date candidate. An uncontested payday can confirm an amount also seen on the

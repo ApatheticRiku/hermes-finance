@@ -855,9 +855,18 @@ def _reconcile_paychecks(
         if monthly and not calendar_confirmed:
             phase = insights._month_anchor([previous, last_slot or last])
         stable_weekday = (last - previous).days % step == 0
-        # A reconciled receipt confirms its scheduled slot, never its shifted weekday.
-        shifted = not monthly and last_slot is not None and last_slot != last and (last_resolved or not stable_weekday)
-        stable_phase = phase is not None if monthly else last_resolved or stable_weekday or shifted
+        shifted = False
+        if not monthly and last_slot is not None and last_slot != last:
+            shifted = last_resolved or not stable_weekday
+            if not shifted:
+                # When pay returns to the established date, two shifted receipts need not mean it moved.
+                scheduled = last_slot + interval
+                first, end = _paycheck_posting_window(scheduled)
+                shifted = (len(by_day.get(scheduled, ())) == 1
+                           and not any(first <= d <= end and d != scheduled for d in by_day))
+            if shifted:
+                accepted[last] = [(d, a, last_slot) for d, a, _ in accepted[last]]
+        stable_phase = phase is not None if monthly else stable_weekday or last_slot is not None
         due = _next_payday((last_slot or last) if shifted or monthly else last, cadence, phase)
         last_paid_slot = last_slot
         next_core, next_slot = None, None
@@ -882,17 +891,21 @@ def _reconcile_paychecks(
             # Compare against accepted pay, not the historical amount that originally identified the cadence.
             prior = [a for d in sorted(accepted) if d < first for _, a, _ in accepted[d]][-3:]
             typical = statistics.median(prior)
-            plausible = []
+            credits = []
             posted = first
             while posted <= end:
-                plausible.extend((posted, a, due) for a in by_day.get(posted, ())
-                                 if (posted, a) in core_credits or insights._stable([typical, typical, a]))
+                credits.extend((posted, a, due) for a in by_day.get(posted, ()))
                 posted += day_step
+            plausible = [p for p in credits if p[:2] in core_credits or insights._stable([typical, typical, p[1]])]
+            # shortcut: below 30% of typical pay, require explicit confirmation if those checks need to count.
+            if (not plausible and len(credits) == 1 and credits[0][0] == due
+                    and 0.3 * typical <= credits[0][1] < typical):
+                plausible = credits
             on_date = [p for p in plausible if p[0] == due]
             provisional = shifted and not last_anchored or monthly and not calendar_confirmed
             if len(on_date) == len(plausible) > 1:
                 same_day_contests[due] = [a for _, a, _ in on_date]
-            elif len(plausible) == 1 and on_date and (in_core or not provisional) and same_day_contests:
+            elif len(plausible) == 1 and on_date and same_day_contests:
                 # One clean payday can break a tie if the same amount was present in both prior cycles.
                 _, amount, _ = on_date[0]
                 prior_slots = [billcal._cycle(due, cadence, k, phase or due.day) for k in (-1, -2)]
@@ -907,7 +920,7 @@ def _reconcile_paychecks(
                 next_slot = due
                 break
             # A shifted receipt needs on-date evidence before its slot can justify restoring a lone credit.
-            if not in_core and provisional and len(plausible) < 2:
+            if not in_core and provisional and len(plausible) < 2 and not on_date:
                 due = _next_payday(due, cadence, phase)
                 continue
             usual_checks = [p for p in plausible if p[1] == typical]
@@ -922,7 +935,7 @@ def _reconcile_paychecks(
                 while remaining and remaining[0] <= end:
                     del accepted[remaining.popleft()]
                 replaced_core = True
-            if last_slot is not None and last_slot != last and (shifted or monthly):
+            if monthly and last_slot is not None and last_slot != last:
                 accepted[last] = [(d, a, last_slot) for d, a, _ in accepted[last]]
                 replaced_core = True
             if len(candidates) == 1:
