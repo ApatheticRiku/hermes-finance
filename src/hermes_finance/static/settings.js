@@ -633,7 +633,7 @@
       }
     };
     const what = {finance_track_bill: 'Track a bill', finance_set_cap: 'Set a budget cap', finance_set_category: 'File a transaction',
-      finance_add_rule: 'Add a rule'};
+      finance_add_rule: 'Add a rule', finance_set_account_visibility: 'Hide or count an account'};
     return [gh(`Waiting for your OK (${list.length})`), list.map((a) => h('div', {class: 'srow tight', dataset: {pending: String(a.id)}},
       ibadge('pencil', RGB.warn, 's'), h('span', {class: 'grow'}, h('b', {}, what[a.tool] || a.tool), h('span', {}, a.summary),
         h('span', {class: 'v'}, (a.origin === 'ask' || a.origin === 'ask_hermes') ? `Ask suggested it ${ago(a.created_at)}` : `${a.client || 'An agent'} asked ${ago(a.created_at)}`)),   // TASK-23: the Ask panel's cards, by origin (review C1: a client can call itself Ask)
@@ -1250,14 +1250,15 @@
   HF.RENDER.settings = async (tk) => {
     fill(document.getElementById('page'), HF.settingsSkeleton());
     // TASK-24 loads rules independently; an unavailable rules route does not hide the other settings.
-    const [d, , rules, cats] = await Promise.all([api('/api/settings/page'), HF.ensureAccounts().catch(() => null),
-      api('/api/rules').catch(() => null), api('/api/categories/page').catch(() => null)]);
+    const [d, , rules, cats, accts] = await Promise.all([api('/api/settings/page'), HF.ensureAccounts().catch(() => null),
+      api('/api/rules').catch(() => null), api('/api/categories/page').catch(() => null),
+      HF.accountTotals.load().catch(() => null)]);
     if (tk !== HF.S.token) return;
     D = d;
     if (ACCESS_PENDING && d.access.mode === ACCESS_PENDING) ACCESS_PENDING = null;
     // hotfix 2026-09-29: one column, every card the same width, read top to bottom (user feedback: the packed 2-column
     // masonry left cards of different lengths side by side, hard to read on desktop). Phones were one column already.
-    const grid = h('div', {class: 'sgrid'}, connectionsCard(d), accessCard(d), aiCard(d), mcpCard(d), syncCard(d), valuationsCard(d),
+    const grid = h('div', {class: 'sgrid'}, connectionsCard(d), HF.accountTotalsCard(accts), accessCard(d), aiCard(d), mcpCard(d), syncCard(d), valuationsCard(d),
       regionCard(d), lookCard(d), dataCard(d), categoriesCard(cats), rulesCard(rules));
     fill(document.getElementById('page'), grid);
   };

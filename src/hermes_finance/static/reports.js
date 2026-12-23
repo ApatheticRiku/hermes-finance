@@ -291,6 +291,7 @@
       maximumFractionDigits: currencyDigits(f.currency),
     }).format(f.totals.net)}`).join(' · ');
     if (foreign) out.push(h('p', {class: 'rp-note'}, `For the months shown: ${foreign}. Not added to ${y.currency}.`));
+    out.push(HOOKS.leftNote('Spending'));
     return [selected, ...out];
   }
 

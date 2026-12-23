@@ -242,7 +242,7 @@ def _accounts(conn: sqlite3.Connection, query: str) -> tuple[dict[str, Any], ...
     rows = conn.execute(
         f"""SELECT a.account_id, a.name, a.official_name, a.mask, a.type, i.institution_name
            FROM accounts a LEFT JOIN items i ON i.item_id = a.item_id
-           WHERE {account_policy_sql("a")}
+           WHERE {account_policy_sql("a", section="transactions")}
            ORDER BY i.created_at, a.name, a.account_id""").fetchall()
     tiers = (lambda a: a["account_id"] == q,
              lambda a: a["mask"] == q,

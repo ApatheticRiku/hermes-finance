@@ -103,6 +103,7 @@ FEATURE_FILES = ("iconpick", "goals", "txmeta", "billcal", "rollover", "alpaca",
                  "reports",                                                        # + 0.5 B2's Reports pages
                  "forecasthover",                                                  # + the Forecast chart's day card
                  "pdfimport",                                                      # + 0.5's PDF import screens
+                 "accounttotals",                                                  # + #47's Accounts in totals
                  "budgets")                                                        # + polish P2A's grouped Budgets (last)
 STATIC_FILES["enablebanking.js"] = "text/javascript; charset=utf-8"
 STATIC_FILES["popclose.js"] = "text/javascript; charset=utf-8"   # B2: one close-on-scroll rule for every popover (no CSS)

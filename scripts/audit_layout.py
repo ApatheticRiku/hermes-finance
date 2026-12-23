@@ -235,6 +235,21 @@ PAID_JS = """(() => { const f = window.fetch;
     return new Response(JSON.stringify(d), {status: r.status, headers: {'Content-Type': 'application/json'}}); };
   location.hash = '#/settings?plan=paid'; return 1; })()"""
 
+# #47: accounts left out of the totals, answered in the page like PAID_JS: the first two are hidden, the third is a
+# duplicate copy, on Settings, on the "accounts left out" line and in the Transactions filter; nothing is saved
+HIDDEN_JS = """(() => { const f = window.fetch;
+  window.fetch = async (u, o) => { const r = await f(u, o), url = String(u), list = url.includes('/api/accounts/visibility');
+    if (!list && !(url.includes('/api/transactions?') && url.includes('facets=1'))) return r;
+    const d = await r.json(), all = list ? d.accounts : d.facets.accounts;
+    if (list && all.length > 2) {
+      const [a, b, c] = all; a.state = b.state = 'hidden'; c.state = 'duplicate';
+      c.duplicate_of = {id: all[3].id, name: all[3].name, institution: all[3].institution, hidden: false};
+      c.pair = {simplefin: c.id, plaid: all[3].id, simplefin_name: c.name, plaid_name: all[3].name, mask: c.mask, picked: 'plaid'};
+      d.counts = {counted: all.length - 3, hidden: 2, duplicate: 1};
+    } else if (!list) all.slice(-2).forEach((a) => { a.state = 'hidden'; });
+    return new Response(JSON.stringify(d), {status: r.status, headers: {'Content-Type': 'application/json'}}); };
+  location.hash = `${location.hash.split('?')[0]}?window=all`; return 1; })()"""
+
 
 def sync_state(kind: str, ready: str) -> list[str]:
     # Pin the brief panel in the readiness microtask, before any settling/CDP round trip can outlast its 4s timer.
@@ -247,7 +262,7 @@ REVEAL_NB = ("(() => { const m = document.querySelector('#page .nb button.more')
 
 
 # (name, page, steps, scope, when): steps are JS run in order after the page loads (each followed by a short wait);
-# scope is where the checks look (page | modal | panel | drawer | txpanel | syncp); when: "all" or "phone" / "wide" only, or
+# scope is where the checks look (page | modal | panel | drawer | txpanel | syncp | filters); when: "all" or "phone" / "wide" only, or
 # (TASK-19) "dock" / "nodock": 1400px and wider, where the transaction sheet docks beside the table, or narrower.
 STATES: list[tuple[str, str, list[str], str, str]] = [
     *[(p, p, [], "page", "all") for p in PAGES],
@@ -344,6 +359,12 @@ STATES: list[tuple[str, str, list[str], str, str]] = [
     ("settings-login-setup", "settings", [click("#page .choice", "Built-in login"), wait_for("#sheet .wiz")], "modal", "all"),
     ("settings-new-token", "settings", [click("#page .sc button.lnk", "New token")], "page", "all"),
     ("settings-carfax-how", "settings", [click("#page details.cfg summary", "How")], "page", "all"),
+    ("settings-hidden", "settings", [HIDDEN_JS, wait_for("#page .actgroup[data-state=duplicate] .btn", SLOW)], "page", "all"),   # #47
+    ("settings-account", "settings", [click("#page button.actrow")], "modal", "all"),
+    ("left-out", "budgets", [HIDDEN_JS, wait_for("#page .actout button", SLOW), click("#page .actout button")], "modal", "all"),
+    ("tx-filter-accounts", "transactions", [HIDDEN_JS, wait_for("#page .txleft button", SLOW), click("#page .tfbtn"),
+                                            wait_for(".tfd [aria-label=\"Any account\"]"), click(".tfd [aria-label=\"Any account\"]"),
+                                            wait_for(".tfaccts .tfh2", SLOW)], "filters", "all"),
     ("settings-paid", "settings", [PAID_JS, wait_for("#page .seg [data-k=paid][aria-pressed=true]", SLOW)], "page", "all"),
     *[(f"setup-{k}", f"setup?step={k}", [], "page", "all") for k in range(1, 7)],
     ("import-drop", "accounts", [click("[data-add=home]"), click("#sheet .opt", "Import a file"), wait_for("#sheet .drop")], "modal", "all"),
@@ -459,6 +480,7 @@ STATES += [
 # TASK-21: these run at every width (the five pages' and the three phones') in both themes, with the tap check on phones
 EVERY_WIDTH = {"recurring-bill-est", "bill-sheet", "recurring-every-2-months", "track-sheet", "track-sheet-varies",
                "sync-busy", "sync-result", "sync-relogin", "sync-refresh-one",   # (TASK-22f: the sync header and panel)
+               "settings-hidden", "settings-account", "left-out", "tx-filter-accounts",   # (#47: hidden accounts)
                "settings-paid",                                                  # (TASK-22g: the Paid plan's line)
                "chat-closed", "chat-open", "chat-answer", "chat-approved",       # (TASK-23: the Ask panel,
                "chat-error", "chat-retry",                                       #  and its two failure states)
@@ -522,6 +544,7 @@ const fail = (check, rule, els, detail) => V.push({check, rule, what: els.map(wh
 const roots = {page: [document.querySelector('main'), document.getElementById('side'), document.getElementById('tabbar')],
   modal: [document.getElementById('sheet')], panel: [document.getElementById('panel')], drawer: [document.getElementById('side')],
   syncp: [document.getElementById('syncp')],
+  filters: [document.querySelector('.tfd')],   // the Transactions filter drawer
   chat: [document.getElementById('chat')],   // TASK-23: the Ask panel
   inflows: [document.querySelector('.rp-inflow-manager[open]')],
   txpanel: [document.getElementById('txpanel'), document.querySelector('main')]}[scope]

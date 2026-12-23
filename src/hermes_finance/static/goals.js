@@ -63,7 +63,7 @@
     const rgb = goalRGB(g);
     const color = goalColour(g);
     if (g.excluded_account || g.progress == null) {
-      const reason = g.excluded_account ? 'Its account is excluded by the account policy' : 'Booked balance unknown';
+      const reason = g.excluded_account ? 'Its account is hidden from your totals' : 'Booked balance unknown';
       // The account policy is a reversible read filter, not a deleted account: no ring, no figure, no pace or archive
       // advice. The card still opens the edit sheet.
       const el = h('section', {class: 'card goal', dataset: {goal: String(g.id)}, tabindex: '0', role: 'button',
@@ -188,13 +188,13 @@
         h('div', {class: 'stk', role: 'img', 'aria-label': saves.map((g) => `${g.name} ${money(Math.min(g.progress, g.target))}`).join(', ')},
           saves.map((g) => h('i', {style: {width: `${(Math.min(Math.max(g.progress, 0), g.target) / t.saving_target) * 100}%`, background: goalColour(g)}})))]
         : h('p', {class: 'sub'}, all.some((g) => !g.excluded_account) ? `No savings goals in ${d.currency}.` : all.length
-          ? 'Its account is excluded by the account policy, so the saving total waits until the policy includes it.'
+          ? 'Its account is hidden from your totals, so the saving total waits until it counts again.'
           : 'No Save up goal yet. A target turns a savings account into progress you can see.'),
       h('button', {class: 'ghost-row', type: 'button', dataset: {add: 'goal'}, 'aria-label': 'Add a new goal',
         onclick: () => newGoalSheet('save')},
         ibadge('plus', RGB.acc, 's'),
         h('span', {class: 'grow'}, h('b', {}, 'Add a new goal'), h('span', {}, 'Save up, pay off, or monthly')),
-        icon('chevr')));
+        icon('chevr')), HOOKS.leftNote('Goals'));
   }
 
   async function renderGoals(tk) {

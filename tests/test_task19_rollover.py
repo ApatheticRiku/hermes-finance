@@ -296,6 +296,10 @@ def strip_new(d: dict) -> dict:
         if (options := acc.pop("loan_options", None)) is not None:
             assert {o["id"]: o["balance"] for o in options if not o["synced"]} == \
                 {m["id"]: m["balance"] for m in acc["manual"] if m["kind"] == "loan"}
+        # #47: a car / home says whether its loan is hidden. Set aside only when it isn't: a hidden one changes the totals
+        for m in acc["manual"]:
+            if m.get("loan_hidden") is False:
+                del m["loan_hidden"]
         # v21 (SimpleFIN): the status block and every row's provider are new metadata. They are set aside only while
         # nothing is connected and every row is Plaid's; a connected SimpleFIN changes the totals and must still fail.
         sf = acc.pop("simplefin", None)

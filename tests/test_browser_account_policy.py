@@ -80,7 +80,7 @@ def test_manual_accounts_agree_with_the_server_when_one_is_excluded_by_policy(tm
             assert sheet["open"] and money(sheet["preview"]) == 100.0
             assert "Own $100" in sheet["ownowe"] and "Owe $0" in sheet["ownowe"]
             assert sheet["count"] == "all 1 account counted"
-            assert sheet["note"] == "1 account excluded by the account policy, so not counted here"
+            assert sheet["note"] == "1 account left out in Settings, so not counted here"
             assert sheet["rows"] == ["manual:2"]
     finally:
         srv.close()
@@ -363,7 +363,7 @@ def test_goals_page_tells_the_truth_about_a_policy_excluded_account(tmp_path):
                 card = f'[data-goal="{g["id"]}"]'
                 text = b.js(f"(() => {{const el=document.querySelector({json.dumps(card)}); "
                             "return el ? el.textContent.replace(/\\s+/g, ' ').trim() : null;})()")
-                assert "Its account is excluded by the account policy" in text
+                assert "Its account is hidden from your totals" in text
                 assert "$0.00" not in text
                 assert "archive this goal" not in text
                 assert "isn't there any more" not in text and "isn\u2019t there any more" not in text
@@ -373,7 +373,7 @@ def test_goals_page_tells_the_truth_about_a_policy_excluded_account(tmp_path):
                                "return el ? el.textContent.replace(/\\s+/g, ' ').trim() : null;})()")
                 assert summary, "the Goals page has no summary card"
                 assert "No Save up goal yet" not in summary, summary
-                assert "excluded by the account policy" in summary, summary
+                assert "hidden from your totals" in summary, summary
                 assert "$" not in b.js(f"(() => {{const f=document.querySelector({json.dumps(card + ' .gfig')}); "
                                        "return f ? f.textContent : '';})()")
             assert b.problems() == []

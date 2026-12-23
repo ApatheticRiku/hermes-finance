@@ -572,6 +572,8 @@ SETTINGS_DOM = DOM_COMMON + r"""
     fill: m.querySelector('i') ? m.querySelector('i').offsetWidth / m.offsetWidth : null} : null);
   const slots = conn && [...conn.querySelectorAll('.srow')].find((r) => (r.querySelector('.grow > b') || {}).textContent === 'Plaid connections');
   return {
+    totals: [...document.querySelectorAll('#page .actgroup')].map((g) => ({state: g.dataset.state,
+      says: Number(g.querySelector('.gh').textContent.split('·').pop()), ids: [...g.querySelectorAll('.actrow')].map((r) => r.dataset.account)})),
     slotn: slots && slots.querySelector('.slotn') ? slots.querySelector('.slotn').textContent : null,
     slotline: slots ? [...slots.querySelectorAll('.grow > span')].map((x) => x.textContent).find((t) => / used/.test(t)) || null : null,
     slotbar: bar(slots && slots.querySelector('.meter')),
@@ -1967,7 +1969,13 @@ def check_details(A: Audit, acc: dict, details: dict, dom: dict, db: Path | None
         link = m.get("linked_loan_id")
         loan = manual_by_id.get(link) if link else None
         live_loan = loan if loan and loan["kind"] == "loan" and not loan["archived_at"] else None
-        if m.get("linked_account_id"):   # a synced loan or mortgage (issue #67): its balance is the bank's
+        if d["loan_hidden"]:   # hidden from totals (#47): the page says so and nothing else about it
+            A.eq(f"{name} page: nothing of its hidden loan (API)", (d["loan"], m["loan_hidden"]), (None, True))
+            A.eq(f"{name} page: a hidden loan gives no equity, and the page says why",
+                 (page.get("equity"), page.get("legend"), page.get("why")),
+                 (None, [], "Its loan is hidden from totals, so there is no equity to show."))
+            live_loan = None
+        elif m.get("linked_account_id"):   # a synced loan or mortgage (issue #67): its balance is the bank's
             live_loan = next((o for o in acc["loan_options"] if o["synced"] and o["id"] == m["linked_account_id"]), None)
             own = next((a["current_balance"] for it in acc["items"] if not it["removed_at"] for a in it["accounts"]
                         if a["account_id"] == m["linked_account_id"]), None)
@@ -1979,7 +1987,7 @@ def check_details(A: Audit, acc: dict, details: dict, dom: dict, db: Path | None
              live_loan["id"] if live_loan else None)
         if live_loan:
             check_equity(A, name, m, d, page, live_loan, carried)
-        else:
+        elif not d["loan_hidden"]:
             A.ok(f"{name} page: no linked loan, no equity shown", page.get("equity") is None and page.get("no_loan") is True,
                  got=page.get("equity"), want="no equity, 'No loan linked'")
         if db:
@@ -2258,6 +2266,21 @@ def check_settings(A: Audit, S: Site, d: dict, db: Path | None) -> None:
         check_slots(A, used, conn)
         rows = conn.execute("SELECT COUNT(*) FROM transactions WHERE removed = 0").fetchone()[0]
         conn.close()
+    # #47: "Accounts in totals": every current account once, the ones left out exactly as saved, each heading's count right
+    seen = {g["state"]: g["ids"] for g in d["totals"]}
+    A.eq("Settings 'Accounts in totals': each heading's count = its rows", [g["says"] for g in d["totals"]], [len(g["ids"]) for g in d["totals"]])
+    if db:
+        conn = sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True)
+        current = [r[0] for r in conn.execute("SELECT account_id FROM accounts UNION ALL SELECT 'manual:' || id FROM manual_accounts "
+                                              "WHERE archived_at IS NULL")]
+        last = conn.execute("SELECT status FROM alpaca_snapshots WHERE counted = 1 ORDER BY date DESC LIMIT 1").fetchone()
+        current += ["alpaca:live"] if last and last[0] == "ACTIVE" else []   # connected by API: in its own table
+        row = conn.execute("SELECT value FROM settings WHERE key = 'excluded_accounts'").fetchone()
+        conn.close()
+        left = set(json.loads(row[0])) if row else set()
+        A.eq("Settings 'Accounts in totals': every current account once", sorted(x for ids in seen.values() for x in ids), sorted(current))
+        A.eq("Settings 'Accounts in totals': Counted = the accounts no total leaves out", sorted(seen.get("counted", [])),
+             sorted(x for x in current if x not in left))
     page = S.get("/api/settings/page")
     sources = d["sources"] or []
     A.eq("Settings shows every value source", [x["name"] for x in sources], list(SOURCE_PROVIDER))

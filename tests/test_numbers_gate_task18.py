@@ -29,6 +29,7 @@ def source(name, used, cap, on, locked=False, flag=None):
 
 
 DOM = {
+    "totals": [{"state": "hidden", "says": 1, "ids": ["acc_a"]}, {"state": "counted", "says": 2, "ids": ["acc_b", "manual:1"]}],
     "slotn": "3/10", "slotline": "3 of 10 used · removing a bank doesn't free its slot",
     "slotbar": {"now": "3", "max": "10", "fill": 0.3},
     "sources": [source("Carfax", 2, 6, "true", True, "CARFAX_ENABLED"), source("Redfin", 2, 20, "false"), source("Photos", 0, 60, "true")],
@@ -49,7 +50,7 @@ def run(dom):
 
 def test_the_settings_checks_pass_on_the_right_figures():
     A = run(DOM)
-    assert A.fails() == [] and len(A.results) == 26
+    assert A.fails() == [] and len(A.results) == 27
 
 
 def _wrong(path, value):
@@ -64,6 +65,7 @@ def _wrong(path, value):
 
 @pytest.mark.parametrize("path,value,check", [
     (("slotn",), "4/10", "Settings 'N/10' slots"),
+    (("totals", 1, "says"), 3, "Settings 'Accounts in totals': each heading's count"),
     (("slotline",), "4 of 10 used", "Settings 'N of 10 used'"),
     (("slotbar", "fill"), 0.5, "Settings slot meter fill"),
     (("sources", 0, "use"), "Used this month 3 / 6", "Carfax: calls this month"),

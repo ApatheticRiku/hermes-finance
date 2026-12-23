@@ -85,7 +85,8 @@ def test_every_extension_runs_once(browser, features):
     # + (0.5) pdfimport, the PDF statement screens
     # + Enable Banking, the read-only AIS connection row
     # + Forecast inflow management
-    assert browser.js("window.HF_EXT.length") == 23
+    # + accounttotals (#47), which accounts count
+    assert browser.js("window.HF_EXT.length") == 24
     assert browser.problems() == []
 
 

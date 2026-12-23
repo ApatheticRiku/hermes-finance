@@ -367,7 +367,7 @@ def test_finance_sync_over_mcp(chase, client, fake, monkeypatch):
 
 def test_the_tools_one_hook_and_the_manifest():
     p = plugin_ctx()
-    assert len(p.tools) == 23 and len(p.hooks["pre_tool_call"]) == 1 and "finance_sync" in p.tools  # v23: + finance_categories, finance_create/update/delete_category; 0.5: + finance_reports_spending/cashflow/forecast
+    assert len(p.tools) == 25 and len(p.hooks["pre_tool_call"]) == 1 and "finance_sync" in p.tools  # v23: + finance_categories, finance_create/update/delete_category; 0.5: + finance_reports_spending/cashflow/forecast; 0.9: + finance_account_visibility, finance_set_account_visibility
     assert tooldefs.ACTIONS == ("finance_sync",) and "finance_sync" not in tooldefs.READS + tooldefs.WRITES
     assert tooldefs.TOOLS["finance_sync"].schema() == {
         "type": "object", "additionalProperties": False,

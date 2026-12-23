@@ -16,7 +16,7 @@ import sqlite3
 from datetime import date
 from typing import Any, Callable
 
-from . import alpaca, api, billcal, bills, goals, rollover, rulebook, simplefin, simplefin_sync, txmeta
+from . import alpaca, api, billcal, bills, goals, rollover, rulebook, simplefin, simplefin_sync, txmeta, visibility
 
 ALPACA_KEY = "/api/alpaca/key"
 
@@ -26,6 +26,8 @@ def _call(fn, *args, **kw):
         return fn(*args, **kw)
     except (txmeta.TxMetaError, goals.GoalError, rollover.RolloverError, billcal.CalendarError, bills.BillError) as e:
         raise api.ApiError(str(e), e.status, e.field) from None
+    except visibility.VisibilityError as e:
+        raise api.ApiError(str(e), 400, "account") from None
     except rulebook.RuleError as e:   # TASK-24
         raise api.ApiError(str(e), e.status) from None
     except alpaca.Refused as e:
@@ -140,10 +142,27 @@ def simplefin_pending(conn: sqlite3.Connection, params: dict[str, str], today: d
     return got
 
 
+def set_visibility(conn: sqlite3.Connection, data: dict[str, Any], today: date) -> dict[str, Any]:
+    """Settings, Accounts in totals: {id, state: "hidden" | "counted"}. One account; its new list comes back."""
+    account_id, wanted = data.get("id"), data.get("state")
+    if not isinstance(account_id, str) or not account_id:
+        raise api.ApiError("id is required", field="id")
+    if wanted not in ("hidden", "counted"):
+        raise api.ApiError("state must be hidden or counted", field="state")
+    now = {a["id"]: a["state"] for a in visibility.payload(conn)["accounts"]}.get(account_id)
+    if now is None:
+        raise api.ApiError("that account isn't connected any more", 404, "id")
+    if now == "duplicate":
+        raise api.ApiError("this is a duplicate copy: choose which copy counts instead", 409, "id")
+    changed = _call(visibility.change, conn, **{"hide" if wanted == "hidden" else "unhide": [account_id]})
+    return {"changed": changed, **visibility.payload(conn)}
+
+
 GET_ROUTES: dict[str, Callable[[sqlite3.Connection, dict[str, str], date], Any]] = {
     "/api/goals": goals_page,
     "/api/tags": tags,
     "/api/saved-filters": saved_filters,
+    "/api/accounts/visibility": lambda conn, p, t: visibility.payload(conn),   # #47: Settings, Accounts in totals
     "/api/bills-calendar": bills_calendar,
     "/api/alpaca": alpaca_state,
     "/api/bills/lookup": bill_lookup,      # TASK-21
@@ -224,6 +243,7 @@ POST_ROUTES: dict[str, Callable[[sqlite3.Connection, dict[str, Any], date], Any]
                                                        {k: v for k, v in d.items() if k in ("note", "tags")}),
     "/api/saved-filters": lambda conn, d, t: _call(txmeta.save_filter, conn, d.get("name"), d.get("filters")),
     "/api/saved-filters/delete": lambda conn, d, t: _call(txmeta.delete_filter, conn, _id(d)),
+    "/api/accounts/visibility": set_visibility,
     "/api/budgets/rollover": lambda conn, d, t: _call(rollover.set_enabled, conn, d.get("category"), d.get("enabled")),
     "/api/goals": lambda conn, d, t: _call(goals.create, conn, d, t),
     "/api/goals/edit": lambda conn, d, t: _call(goals.edit, conn, _id(d), {k: v for k, v in d.items() if k != "id"}, t),

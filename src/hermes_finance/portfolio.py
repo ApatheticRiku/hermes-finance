@@ -65,12 +65,12 @@ def _investment_series(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
     holding snapshots per day) and one per manual investment account (its balance history). Accounts in the account
     policy contribute nothing."""
     out: dict[str, dict[str, Any]] = {}
-    policy = set(insights.excluded_accounts(conn))
+    policy = set(insights.excluded_accounts(conn, "investments"))
     display = insights._display(conn)
     for r in conn.execute(
             f"""SELECT s.account_id, s.date, SUM(COALESCE(s.value, 0)) FROM holding_snapshots s
                JOIN accounts a ON a.account_id = s.account_id JOIN items i ON i.item_id = a.item_id
-               WHERE i.removed_at IS NULL AND {account_policy_sql("a")}
+               WHERE i.removed_at IS NULL AND {account_policy_sql("a", section="investments")}
                  AND {insights.currency_is_sql(display, "a.iso_currency")}
                GROUP BY s.account_id, s.date"""):
         out.setdefault(f"plaid:{r[0]}", {"values": {}, "until": None})["values"][r[1]] = r[2]
@@ -140,20 +140,20 @@ RESIDUAL_MIN = 0.01 - 1e-9  # a balance/holdings gap under a cent isn't shown
 
 
 def investments(conn: sqlite3.Connection, today: date) -> dict[str, Any]:
-    policy = set(insights.excluded_accounts(conn))
+    policy = set(insights.excluded_accounts(conn, "investments"))
     display = insights._display(conn)
     accts = conn.execute(
         f"""SELECT a.account_id, a.name, a.official_name, a.mask, a.subtype, a.current_balance, a.iso_currency,
                   a.updated_at, i.institution_name, i.institution_id, i.item_id, i.provider
            FROM accounts a JOIN items i ON i.item_id = a.item_id
-           WHERE i.removed_at IS NULL AND a.type = 'investment' AND {account_policy_sql("a")}
+           WHERE i.removed_at IS NULL AND a.type = 'investment' AND {account_policy_sql("a", section="investments")}
            ORDER BY i.created_at, a.name""").fetchall()
     accts += [a for a in alpaca.networth_rows(conn) if a["account_id"] not in policy]  # TASK-19: Alpaca, while ACTIVE
     holdings = conn.execute(
         f"""SELECT h.*, a.name AS account_name, a.mask, sl.ticker IS NOT NULL AS has_logo FROM holdings h
            JOIN accounts a ON a.account_id = h.account_id JOIN items i ON i.item_id = a.item_id
            LEFT JOIN security_logos sl ON sl.ticker = UPPER(h.ticker_symbol) AND sl.png IS NOT NULL
-           WHERE i.removed_at IS NULL AND a.type = 'investment' AND {account_policy_sql("a")}
+           WHERE i.removed_at IS NULL AND a.type = 'investment' AND {account_policy_sql("a", section="investments")}
              AND {insights.currency_is_sql(display, "a.iso_currency")}
            ORDER BY COALESCE(h.institution_value, 0) DESC, h.security_id""").fetchall()
     extra = [h for h in alpaca.holding_rows(conn) if h["account_id"] not in policy]  # its positions and cash
@@ -286,7 +286,7 @@ def _matched(conn: sqlite3.Connection, row: sqlite3.Row, limit: int = 24) -> lis
 
 def debt(conn: sqlite3.Connection, today: date) -> dict[str, Any]:
     observations = ais_balance_state(conn)
-    policy = set(insights.excluded_accounts(conn))
+    policy = set(insights.excluded_accounts(conn, "investments"))
     display = insights._display(conn)
     liab = {(r["account_id"]): r for r in conn.execute(
         "SELECT * FROM liabilities ORDER BY CASE kind WHEN 'credit' THEN 0 ELSE 1 END")}
@@ -294,7 +294,7 @@ def debt(conn: sqlite3.Connection, today: date) -> dict[str, Any]:
         f"""SELECT a.account_id, a.name, a.official_name, a.mask, a.type, a.subtype, a.current_balance, a.credit_limit,
                   a.iso_currency, a.updated_at, i.institution_name, i.institution_id
            FROM accounts a JOIN items i ON i.item_id = a.item_id
-           WHERE i.removed_at IS NULL AND a.type IN ('credit', 'loan') AND {account_policy_sql("a")}
+           WHERE i.removed_at IS NULL AND a.type IN ('credit', 'loan') AND {account_policy_sql("a", section="investments")}
            ORDER BY i.created_at, a.name""").fetchall()
     cards, loans, others = [], [], []
     for a in plaid:

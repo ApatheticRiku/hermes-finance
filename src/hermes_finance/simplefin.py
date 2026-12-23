@@ -394,6 +394,7 @@ class Account:
     mask: str | None
     transactions: list[Tx] = field(default_factory=list)
     raw: dict = field(default_factory=dict)
+    org_key: str = ""         # what tells its bank apart when it has no connection (_org), else unused
 
 
 @dataclass
@@ -475,6 +476,19 @@ def guess_type(name: str, holdings: bool, balance: int, available: int | None) -
     return "other", None, "low"
 
 
+def _org(item: dict) -> tuple[str, str]:
+    """(key, name) of the bank an account names itself. SimpleFIN 1 has no `connections`: each account carries an `org`
+    instead (id, domain, name; all optional). Endute still answers that way. The key is compared, never shown."""
+    org = item.get("org")
+    if not isinstance(org, dict):
+        return "", ""
+    # half a surrogate pair is valid JSON, but it can be neither hashed nor stored
+    text = {x: str(org[x]).encode("utf-8", "ignore").decode().strip() for x in ("id", "domain", "name")
+            if org.get(x) and isinstance(org[x], (str, int))}
+    return (next((text[x] for x in ("id", "domain", "name") if text.get(x)), ""),
+            next((n for n in (_scrub_id(text.get(x)) for x in ("name", "domain", "id")) if n), ""))
+
+
 def normalize(payload: Any) -> Payload:
     """The v2 Account Set: connections by conn_id, accounts joined to their connection, transactions in our Plaid
     sign. Unknown keys are ignored; `holdings` is kept only as the type hint (nothing is imported from it)."""
@@ -496,6 +510,7 @@ def normalize(payload: Any) -> Payload:
             continue
         conn_id = str(item.get("conn_id") or "")
         connection = connections.get(conn_id)
+        org_key, org_name = _org(item)
         txs: list[Tx] = []
         for t in item.get("transactions") or []:
             if not isinstance(t, dict) or not t.get("id"):
@@ -518,10 +533,11 @@ def normalize(payload: Any) -> Payload:
         except (InvalidOperation, ValueError):
             raise SimpleFinError("SimpleFIN returned an account amount in an unexpected format.") from None
         accounts.append(Account(
-            id=str(item["id"]), conn_id=conn_id, connection_name=(connection.name if connection else ""),
+            id=str(item["id"]), conn_id=conn_id, connection_name=(connection.name if connection else "") or org_name,
             name=str(item.get("name") or ""), currency=(str(item["currency"]) if item.get("currency") else None),
             balance_cents=balance, available_cents=available, balance_date=_epoch_day(item.get("balance-date")),
-            has_holdings=bool(item.get("holdings")), mask=mask_of(item.get("name")), transactions=txs, raw=item))
+            has_holdings=bool(item.get("holdings")), mask=mask_of(item.get("name")), transactions=txs, raw=item,
+            org_key=org_key))
     return Payload(accounts, connections, errors, raw=payload)
 
 

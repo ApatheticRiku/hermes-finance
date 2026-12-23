@@ -22,6 +22,7 @@ Every `finance` command, with its `--help` exactly as the code prints it. Run th
 | [`ai-apply`](#finance-ai-apply) | apply the AI's decisions for an ai-queue run (validated, atomic, once) |
 | [`manual`](#finance-manual) | accounts Plaid can't see: list / add / edit / archive |
 | [`networth-custom`](#finance-networth-custom) | list or change which accounts the Custom net worth counts |
+| [`accounts`](#finance-accounts) | which accounts count in totals; hide one everywhere, or count it again |
 | [`account-policy`](#finance-account-policy) | list or change the accounts left out of every read |
 | [`match-payments`](#finance-match-payments) | apply new bank payments to loans and credit cards by their match pattern (source auto; never a connected card's payment) |
 | [`loan-match`](#finance-loan-match) | alias of match-payments |
@@ -58,13 +59,13 @@ Every `finance` command, with its `--help` exactly as the code prints it. Run th
 
 ```text
 usage: finance [-h] [-v]
-               {serve,sync,status,enablebanking,simplefin,query,export,classify-apply,unclassified,set-category,add-rule,ai-queue,ai-apply,manual,networth-custom,account-policy,match-payments,loan-match,loan-apply,loan-unapply,revalue,photos,api-usage,refresh-institutions,refresh-logos,spend,budget-status,txns,networth,bills,loans,holdings,cashflow,reports-spending,reports-cashflow,reports-forecast,mcp,settings,access,goals,alpaca-sync,doctor,backup,restore,categories,rules}
+               {serve,sync,status,enablebanking,simplefin,query,export,classify-apply,unclassified,set-category,add-rule,ai-queue,ai-apply,manual,networth-custom,accounts,account-policy,match-payments,loan-match,loan-apply,loan-unapply,revalue,photos,api-usage,refresh-institutions,refresh-logos,spend,budget-status,txns,networth,bills,loans,holdings,cashflow,reports-spending,reports-cashflow,reports-forecast,mcp,settings,access,goals,alpaca-sync,doctor,backup,restore,categories,rules}
                ...
 
 Plaid -> local SQLite budgeting pipeline
 
 positional arguments:
-  {serve,sync,status,enablebanking,simplefin,query,export,classify-apply,unclassified,set-category,add-rule,ai-queue,ai-apply,manual,networth-custom,account-policy,match-payments,loan-match,loan-apply,loan-unapply,revalue,photos,api-usage,refresh-institutions,refresh-logos,spend,budget-status,txns,networth,bills,loans,holdings,cashflow,reports-spending,reports-cashflow,reports-forecast,mcp,settings,access,goals,alpaca-sync,doctor,backup,restore,categories,rules}
+  {serve,sync,status,enablebanking,simplefin,query,export,classify-apply,unclassified,set-category,add-rule,ai-queue,ai-apply,manual,networth-custom,accounts,account-policy,match-payments,loan-match,loan-apply,loan-unapply,revalue,photos,api-usage,refresh-institutions,refresh-logos,spend,budget-status,txns,networth,bills,loans,holdings,cashflow,reports-spending,reports-cashflow,reports-forecast,mcp,settings,access,goals,alpaca-sync,doctor,backup,restore,categories,rules}
     serve               local budgeting dashboard; connect / reconnect banks
     sync                pull transactions, balances, liabilities, holdings (Plaid and SimpleFIN)
     status              items, accounts, balances, errors, slots used
@@ -80,6 +81,7 @@ positional arguments:
     ai-apply            apply the AI's decisions for an ai-queue run (validated, atomic, once)
     manual              accounts Plaid can't see: list / add / edit / archive
     networth-custom     list or change which accounts the Custom net worth counts
+    accounts            which accounts count in totals; hide one everywhere, or count it again
     account-policy      list or change the accounts left out of every read
     match-payments      apply new bank payments to loans and credit cards by their match pattern
                         (source auto; never a connected card's payment)
@@ -555,6 +557,70 @@ JSON: {today, changed: true | false | null, excluded: [id], custom: {assets, deb
   changed: null when nothing was asked to change.
 ```
 
+## `finance accounts` {#finance-accounts}
+
+```text
+usage: finance accounts [-h] [--json] COMMAND ...
+
+Which accounts count. A hidden account leaves every total, report and agent answer. It keeps
+syncing and nothing is deleted. Without a command: the accounts that count, and how many don't.
+
+positional arguments:
+  COMMAND
+    visibility  every account: counted, hidden everywhere, or a duplicate copy
+    hide        leave accounts out of every total, report and agent answer
+    unhide      count hidden accounts again
+
+options:
+  -h, --help    show this help message and exit
+  --json        print the JSON described below
+
+ACCOUNT is an account's last digits, its name, part of its name, or its id. Custom net worth has
+its own selection (`finance networth-custom`).
+```
+
+### `finance accounts visibility` {#finance-accounts-visibility}
+
+```text
+usage: finance accounts visibility [-h] [--json]
+
+Every current account with its id and whether it counts (read-only).
+
+options:
+  -h, --help  show this help message and exit
+  --json      print JSON
+```
+
+### `finance accounts hide` {#finance-accounts-hide}
+
+```text
+usage: finance accounts hide [-h] [--json] ACCOUNT [ACCOUNT ...]
+
+Leave accounts out of every total, report and agent answer.
+
+positional arguments:
+  ACCOUNT     last digits, a name, part of one, or an id
+
+options:
+  -h, --help  show this help message and exit
+  --json      print the result as JSON
+```
+
+### `finance accounts unhide` {#finance-accounts-unhide}
+
+```text
+usage: finance accounts unhide [-h] [--json] ACCOUNT [ACCOUNT ...]
+
+Count hidden accounts again.
+
+positional arguments:
+  ACCOUNT     last digits, a name, part of one, or an id
+
+options:
+  -h, --help  show this help message and exit
+  --json      print the result as JSON
+```
+
 ## `finance account-policy` {#finance-account-policy}
 
 ```text
@@ -575,6 +641,7 @@ options:
   --list                show the saved policy and whether each id resolves (the default)
   --json                print the saved ids, the unresolved ids and the count
 
+This is the list `finance accounts hide` changes. A SimpleFIN duplicate is listed too, but only your answer on the Accounts page can count it again.
 An id is a Plaid account_id, or manual:<id>. An id that is not a current account is kept (a bank can be temporarily removed) and reported as unresolved.
 ```
 
@@ -1149,7 +1216,7 @@ Serves the finance_* tools over the Model Context Protocol on stdin/stdout, for 
 (Claude Desktop, Cursor, Codex, ...). The same tools as the Hermes plugin and the same numbers as `finance <command>
 --json`: finance_spend, finance_budget_status, finance_transactions, finance_networth, finance_bills, finance_loans,
 finance_holdings, finance_cashflow, finance_reports_spending, finance_reports_cashflow, finance_reports_forecast,
-finance_status, finance_goals, finance_rules, finance_categories. Read-only (the
+finance_status, finance_goals, finance_rules, finance_categories, finance_account_visibility. Read-only (the
 database is opened read-only; never calls Plaid).
 `finance serve` also serves them over streamable HTTP at /mcp, behind its access gate.
 
@@ -1157,8 +1224,8 @@ finance_sync syncs the banks now (Plaid, one sync a minute per bank) and says wh
 first asks the banks for fresh data, only if Settings allows it, and on a paid Plaid plan as a pending action.
 
 The write tools (finance_set_category, finance_add_rule, finance_set_cap, finance_track_bill,
-finance_create_category, finance_update_category, finance_delete_category) are listed only after
-`finance mcp allow-writes on`, and even then a call changes nothing: it is saved as a pending action for you to
+finance_create_category, finance_update_category, finance_delete_category,
+finance_set_account_visibility) are listed only after `finance mcp allow-writes on`, and even then a call changes nothing: it is saved as a pending action for you to
 decide (Settings -> Connect other agents -> Approve / Decline). Needs the optional extra: uv sync --extra mcp
 ```
 

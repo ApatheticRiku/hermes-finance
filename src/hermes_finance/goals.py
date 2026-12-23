@@ -541,7 +541,7 @@ def edit(conn: sqlite3.Connection, goal_id: Any, data: dict[str, Any], today: da
         a = {x["id"]: x for x in accounts(conn)}.get(g["account_id"])
         if a is None:
             if g["account_id"] in _excluded_ids(conn):
-                raise GoalError("the account policy excludes its account · include it again on Accounts",
+                raise GoalError("its account is hidden from your totals · count it again in Settings, Accounts in totals",
                                 field="earmark")
             raise GoalError("its account isn't there any more", field="earmark")
         amount = _amount(data["earmark"], "earmark", "The amount set aside", allow_zero=True)
@@ -630,7 +630,7 @@ def text(p: dict[str, Any]) -> str:
         src = (f" · {g['account']['label']}" if g["account"] else "") + (
             {"account": " (whole account)", "earmark": " (part of it)", "manual": " (logged by hand)"}.get(g["track"] or "", ""))
         if g.get("excluded_account"):
-            lines.append(f"#{g['id']} {g['name']} [{head}{src}]: its account is excluded by the account policy")
+            lines.append(f"#{g['id']} {g['name']} [{head}{src}]: its account is hidden from your totals")
             continue
         if g["progress"] is None:
             lines.append(f"#{g['id']} {g['name']} [{head}{src}]: booked balance unknown")

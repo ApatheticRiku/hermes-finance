@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from agent_tools import TODAY, build, rows
-from hermes_finance import auth, config, db, mcp_state, prefs, redact, secretstore, tooldefs
+from hermes_finance import auth, config, db, mcp_state, prefs, redact, secretstore, tooldefs, visibility
 from hermes_finance.web import App
 
 LOCAL = {"Host": "127.0.0.1:8765"}
@@ -738,3 +738,75 @@ def test_an_unexpected_crash_mid_turn_declines_its_card_and_leaks_nothing(app, l
     s, r = ask(app, "Raise it, and my bills?")
     assert s == 500 and r == {"error": "internal error (RuntimeError)"}
     assert [x[3] for x in pending_rows()] == ["rejected"] and cap_of("Other Shopping") == 850.0
+
+
+# --- a chat from before an account was hidden (#47) ------------------------------------------------------------------
+
+def hide(ids=(), unhide=()):
+    conn = db.connect(config.db_path())
+    try:
+        assert visibility.change(conn, hide=ids, unhide=unhide)
+    finally:
+        conn.close()
+
+
+def said(req) -> list[str]:
+    return [m["content"] for m in req["messages"] if m["role"] in ("user", "assistant")]
+
+
+def test_a_chat_from_before_an_account_was_hidden_is_never_sent_again(app, llm):
+    llm.script = [{"message": answer(t)} for t in ("Nova Checking has $9,123.25.", "I can't see that one.", "Still two.", "Three.")]
+    log = []
+
+    def turn(q):
+        s, r = ask(app, q, log)
+        assert s == 200, r
+        log.extend([{"role": "user", "content": q, "seen": r.get("seen")}, {"role": "assistant", "content": r["reply"], "seen": r.get("seen")}])
+        return r, said(llm.requests[-1])
+
+    r, _ = turn("What's in Nova Checking?")
+    assert "seen" not in r and "fresh" not in r             # nothing hidden, nothing to mark
+    hide(["acc_nova_chk"])                                # Settings, the command line, another device: all the same setting
+    r, sent = turn("And now?")
+    assert sent == ["And now?"] and r["fresh"] and r["seen"]
+    assert "9,123.25" not in json.dumps(llm.requests[1]) and "Nova Checking" not in json.dumps(llm.requests[1])
+    # what was said since is remembered; the old part stays out, whatever the page sends
+    r, sent = turn("How many are left?")
+    assert sent == ["And now?", "I can't see that one.", "How many are left?"] and r["fresh"]
+    # another account hidden: fresh again. None hidden: there's nothing to keep back
+    hide(["acc_usb_cc"])
+    assert ask(app, "x", log)[1]["fresh"] and said(llm.requests[-1]) == ["x"]
+    hide(unhide=["acc_nova_chk", "acc_usb_cc"])
+    assert "fresh" not in ask(app, "y", log)[1] and said(llm.requests[-1])[:2] == ["What's in Nova Checking?", "Nova Checking has $9,123.25."]
+
+
+def test_a_chat_without_marks_isnt_sent_while_an_account_is_hidden(app, llm):
+    old = [{"role": "user", "content": "before"}, {"role": "assistant", "content": "Nova Checking has $9,123.25."}]   # a 0.8.1 page
+    hide(["acc_nova_chk"])
+    for mark in ({}, {"seen": None}, {"seen": ""}, {"seen": 1}, {"seen": ["x"]}):
+        s, r = ask(app, "now", [{**m, **mark} for m in old])
+        assert s == 200 and r["fresh"] and said(llm.requests[-1]) == ["now"], mark
+    # a question that failed has no mark and no answer: left out, but nothing the page needs to explain
+    s, r = ask(app, "now", old[:1])
+    assert s == 200 and "fresh" not in r and said(llm.requests[-1]) == ["now"]
+
+
+@pytest.mark.parametrize(("mode", "name"), [("api", "_api_turn"), ("hermes", "_hermes_turn"), ("cli", "_cli_turn")])
+def test_every_way_ask_answers_gets_the_same_trimmed_chat(app, monkeypatch, mode, name):
+    from hermes_finance import chat
+    got = []
+
+    def fake(conn, b, history, *rest):
+        got.append([m["content"] for m in history])
+        if history[-1]["content"] == "hide it while you answer":
+            hide(["acc_usb_cc"])
+        return {"reply": "ok", "sources": [], "stats": [], "cards": []}
+
+    monkeypatch.setattr(chat, "brain", lambda conn: {"mode": mode, "label": "x"})
+    monkeypatch.setattr(chat, name, fake)
+    old = [{"role": "user", "content": "before"}, {"role": "assistant", "content": "Nova Checking: $9,123.25"}]
+    assert "seen" not in ask(app, "q", old)[1] and got.pop() == ["before", "Nova Checking: $9,123.25", "q"]
+    hide(["acc_nova_chk"])
+    assert ask(app, "q", old)[1]["fresh"] and got.pop() == ["q"]
+    # hidden while the answer was on its way: it may name the account, so it carries no mark and isn't sent again
+    assert "seen" not in ask(app, "hide it while you answer")[1]

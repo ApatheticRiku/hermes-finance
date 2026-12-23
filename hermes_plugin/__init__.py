@@ -2,7 +2,7 @@
 
 The reads answer from the local hermes-finance database, opened read-only, with exactly the numbers of
 `finance <command> --json`. The writes (finance_set_category, finance_add_rule, finance_set_cap, finance_track_bill and
-v23's finance_create_category / finance_update_category / finance_delete_category) go through Hermes's human approval gate: a pre_tool_call hook asks for approval with the change in
+v23's finance_create_category / finance_update_category / finance_delete_category, and finance_set_account_visibility) go through Hermes's human approval gate: a pre_tool_call hook asks for approval with the change in
 plain words, and the tool only runs once it is approved (a call that can't be done is blocked with the reason, without
 asking). TASK-22's finance_sync runs without asking, except a refresh (ask the banks for fresh data) on a paid Plaid
 plan, which Plaid bills: the hook asks for that one too.
@@ -37,6 +37,7 @@ import importlib
 import json
 import logging
 import os
+import secrets
 import sys
 from pathlib import Path
 from typing import Any
@@ -104,6 +105,9 @@ UNATTENDED_BLOCK = ("{tool} isn't available here: there is nobody here to approv
                     "changed; the owner can make it in the finance app (a proposed change there waits for their OK).")
 # Hermes's own list (tools/approval.py _UNATTENDED_APPROVAL_PLATFORMS), used when that module can't be read
 UNATTENDED_PLATFORMS = frozenset({"webhook", "msgraph_webhook", "api_server"})
+# Hermes files a "session" or "always" answer under the request's rule_key (else the tool's name). A new key each time
+# keeps it to the one change on the card: a yes to hiding an account never lets an agent count one again unasked.
+ASK_EACH_TIME = frozenset({"finance_set_account_visibility"})
 
 
 def _session_env(name: str) -> str:
@@ -219,7 +223,10 @@ class _Finance:
             if nobody:
                 return blocked
             summary = f"{tool_name} with {json.dumps(args, default=str)[:500]}"
-        return {"action": "approve", "message": summary}
+        asked = {"action": "approve", "message": summary}
+        if tool_name in ASK_EACH_TIME:
+            asked["rule_key"] = f"{tool_name}:{secrets.token_hex(8)}"
+        return asked
 
 
 def register(ctx: Any) -> None:

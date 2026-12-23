@@ -201,7 +201,7 @@
       try {
         await post('/api/simplefin/duplicate', {simplefin_account_id: pair.simplefin, plaid_account_id: pair.plaid,
           choice});
-        toast('Saved. The account policy now follows your pick.', [], {timeout: 3000});
+        toast('Saved. Your totals now follow your pick.', [], {timeout: 3000});
         closeModal();
         refresh();
       } catch (e) {
@@ -214,8 +214,8 @@
       h('span', {class: 'row'}, pick(pair, 'plaid', 'Use Plaid'), pick(pair, 'simplefin', 'Use SimpleFIN'),
         pick(pair, 'not_duplicate', 'Not a duplicate')));
     openSheet([h('div', {class: 'shd'}, h('h2', {id: 'sheet-title'}, 'Accounts on both'), closeBtn()),
-      h('p', {}, 'These look like the same account through Plaid and SimpleFIN. Choose which one counts. Until you do, '
-        + 'only the Plaid copy is in your totals.'),
+      h('p', {}, 'These look like the same account through Plaid and SimpleFIN. Choose which one counts. '
+        + ((duplicates || []).some((p) => p.picked) ? 'Pick again to change your answer.' : 'Until you do, only the Plaid copy is in your totals.')),
       (duplicates || []).map(row)], {cls: 'wide'});
   }
 

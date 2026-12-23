@@ -170,7 +170,9 @@
 
   const load = () => { try { const v = JSON.parse(sessionStorage.getItem(KEY) || '[]'); return Array.isArray(v) ? v : []; } catch (e) { return []; } };
   const store = () => { try { sessionStorage.setItem(KEY, JSON.stringify(LOG)); } catch (e) { /* private mode: kept in memory */ } };
-  const LOG = load();        // [{role: 'user'|'assistant'|'note', content, sources?, stats?, cards?: [id]}]
+  // [{role: 'user'|'assistant'|'note', content, sources?, stats?, cards?: [id], seen?, old?, fresh?}]. seen: the server's mark
+  // for which accounts were hidden; old: not sent again; fresh: a question the server answered without what's above it
+  const LOG = load();
   sugOpen = !LOG.some((m) => m.role === 'user');   // a reload mid-chat keeps them folded
   const CARDS = new Map();   // id -> the card as the server last sent it
   let busy = false;
@@ -267,7 +269,10 @@
     return box;
   }
   function entry(m) {
-    if (m.role === 'user') return h('div', {class: 'msg me'}, h('p', {}, m.content));
+    if (m.role === 'user') {
+      return [m.fresh ? h('p', {class: 'hint'}, 'Your hidden accounts changed, so Ask starts fresh from here.') : null,
+        h('div', {class: 'msg me'}, h('p', {}, m.content))];
+    }
     if (m.role === 'note') return h('div', {class: 'msg bot err', role: 'alert'}, h('p', {}, icon('alert'), m.content));
     const out = [h('div', {class: 'msg bot'}, paras(m.content), (m.stats || []).map(stat),
       (m.sources || []).map((s) => h('p', {class: 'src'}, icon('database'), s)))];
@@ -356,7 +361,8 @@
     const q = String(text || '').trim();
     if (!enabled() || !q || busy) return;
     const questionContext = classifyQuestion(q);
-    LOG.push({role: 'user', content: q});
+    const asked = {role: 'user', content: q};
+    LOG.push(asked);
     store();
     sugOpen = false;   // the chat has started: fold the suggestions away
     input.value = '';
@@ -364,9 +370,15 @@
     busy = true;
     draw();
     try {
-      const r = await post('/api/chat', {messages: LOG.filter((m) => m.role !== 'note').map((m) => ({role: m.role, content: m.content}))});
+      const sent = LOG.filter((m) => m.role !== 'note' && !m.old);
+      const r = await post('/api/chat', {messages: sent.map(({role, content, seen}) => (seen ? {role, content, seen} : {role, content}))});
+      if (r.fresh) {
+        for (const m of sent) if (m !== asked && m.seen !== r.seen) m.old = true;
+        asked.fresh = true;
+      }
+      asked.seen = r.seen;
       for (const c of r.cards || []) CARDS.set(c.id, c);
-      LOG.push({role: 'assistant', questionContext, content: r.reply, sources: r.sources || [], stats: r.stats || [], cards: (r.cards || []).map((c) => c.id)});
+      LOG.push({role: 'assistant', questionContext, content: r.reply, sources: r.sources || [], stats: r.stats || [], cards: (r.cards || []).map((c) => c.id), seen: r.seen});
     } catch (e) {
       LOG.push({role: 'note', content: e.message || 'Something went wrong. Try again.'});
     }

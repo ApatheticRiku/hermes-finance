@@ -32,7 +32,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Callable
 
-from . import api, bills, catops, classify, config, db, goals, reads, redact, report, reports, rulebook, syncnow
+from . import api, bills, catops, classify, config, db, goals, reads, redact, report, reports, rulebook, syncnow, visibility
 
 DEFAULT_NEXT = "14d"       # finance bills --next
 DEFAULT_MONTHS = 6         # finance cashflow --months
@@ -274,7 +274,8 @@ def _rule_plan(conn: sqlite3.Connection, a: dict[str, Any]) -> dict[str, Any]:
             raise ToolError(f"pattern is not a valid regex ({e}); use match='exact' for a literal name") from None
     rule = classify.Rule(0, field, match, pattern, 0, regex)
     hits = [r for r in conn.execute("SELECT t.transaction_id, t.merchant_name, t.name, c.source FROM transactions t "
-                                    "LEFT JOIN classifications c USING (transaction_id) WHERE t.removed = 0")
+                                    "LEFT JOIN classifications c USING (transaction_id) WHERE t.removed = 0 "
+                                    f"AND {db.account_policy_sql('t')}")
             if rule.matches(r)]
     how = (f"the regex {pattern!r} (searched anywhere in the {FIELD_WORDS[field]}, case-insensitive)" if regex
            else f"{pattern!r} (the whole {FIELD_WORDS[field]}, case-insensitive)")
@@ -412,6 +413,37 @@ def _delete_category(conn: sqlite3.Connection, a: dict[str, Any], today: date) -
     return _category_check(catops.delete, conn, name, move_to)
 
 
+# --- which accounts count (#47): visibility.py ------------------------------------------------------------------------
+
+def _visibility_plan(conn: sqlite3.Connection, a: dict[str, Any]) -> tuple[str | None, str]:
+    """(the account's id, what the approval card says). "count" is never checked here, and the card repeats only the
+    caller's own words: an agent can't find out which accounts are hidden, or that one is."""
+    wanted = _text(a["account"], "account")
+    if a["action"] == "count":
+        return None, (f"Count the hidden account {wanted!r} in every total, report and agent answer again. If no hidden "
+                      "account matches, nothing changes.")
+    try:
+        found = visibility.resolve(conn, wanted, "counted")
+    except visibility.VisibilityError as e:
+        raise ToolError(str(e)) from None
+    name = f"{found['name'] or 'Account'}" + (f" ••{found['mask']}" if found["mask"] else "") \
+        + (f" ({found['institution']})" if found["institution"] else "")
+    return found["id"], (f"Hide {name} everywhere: it leaves every total, report and agent answer. It keeps syncing and "
+                         "nothing is deleted. Count it again in Settings, Accounts in totals.")
+
+
+def _set_visibility(conn: sqlite3.Connection, a: dict[str, Any], today: date) -> dict[str, Any]:
+    account_id, _ = _visibility_plan(conn, a)
+    try:
+        if a["action"] == "hide":
+            visibility.change(conn, hide=[account_id])
+        else:
+            visibility.change(conn, unhide=[visibility.resolve(conn, a["account"], "hidden")["id"]])
+    except visibility.VisibilityError as e:
+        raise ToolError(str(e)) from None
+    return {"action": a["action"], "applied": True, **visibility.agent_payload(conn)}
+
+
 def _bill_plan(conn: sqlite3.Connection, a: dict[str, Any]) -> dict[str, Any]:
     """TASK-21: bills.plan for the tool's arguments. The merchant must be in the data (exact, or a unique
     case-insensitive match; otherwise refused with the candidates); every and usually are checked there, stop only on a
@@ -470,6 +502,7 @@ PLANS: dict[str, Callable[[sqlite3.Connection, dict[str, Any]], str]] = {
     "finance_create_category": lambda conn, a: _create_category_plan(conn, a)[3],
     "finance_update_category": lambda conn, a: _update_category_plan(conn, a)[2],
     "finance_delete_category": lambda conn, a: _delete_category_plan(conn, a)[2],
+    "finance_set_account_visibility": lambda conn, a: _visibility_plan(conn, a)[1],
 }
 
 # --- the tools --------------------------------------------------------------------------------------------------------
@@ -545,6 +578,10 @@ TOOLS: dict[str, Tool] = {t.name: t for t in (
          "Every category with its group, icon, built-in/user flag, hidden flag, monthly cap and spend this month. "
          "Hidden categories are also named separately: never offer one as a new filing target.",
          {}, _categories_read, "categories"),
+    Tool("finance_account_visibility",
+         "Which accounts the totals count, by name, and how many the user hid or are duplicate copies. Hidden accounts are "
+         "never named: they're in no answer, even when asked for by name.",
+         {}, lambda conn, a, today: visibility.agent_payload(conn), "accounts"),
     Tool("finance_sync",
          "Sync connected Plaid, SimpleFIN and Enable Banking accounts (transactions and balances) and report changes with "
          "data_age. refresh=true first asks the banks for fresh data, if Settings allows it; on a paid Plaid plan that "
@@ -599,6 +636,12 @@ TOOLS: dict[str, Tool] = {t.name: t for t in (
          {"name": _string("the user category to delete, case-insensitive"),
           "move_to": _string("the visible spending category everything filed under it moves to")},
          _delete_category, required=("name", "move_to"), write=True),
+    Tool("finance_set_account_visibility",
+         "Hide one account from every total, report and agent answer (hide), or count a hidden one again (count). It "
+         "keeps syncing and nothing is deleted. Needs the user's approval.",
+         {"action": _string("hide or count", enum=["hide", "count"]),
+          "account": _string("account: last digits, name, or part of the name; one account only")},
+         _set_visibility, required=("action", "account"), write=True),
     Tool("finance_track_bill",
          "Track a merchant as a bill by hand (track), change a bill's schedule or amount (update), or stop tracking one "
          "(stop: a detected one is no longer listed). A bill is the merchant: its charges on any account count. Needs "
@@ -659,7 +702,7 @@ def run_read(name: str, args: Any, path: Path, day: date) -> dict[str, Any]:
     a = check_args(t, args)
     conn = read_connection(path)
     try:
-        return t.run(conn, a, day)
+        return visibility.for_agents(conn, t.run(conn, a, day))
     except reads.ReadError as e:
         raise ToolError(str(e)) from None
     except sqlite3.Error as e:
@@ -690,7 +733,7 @@ def run_action(name: str, args: Any, path: Path, day: date) -> dict[str, Any]:
     a = check_args(t, args)
     conn = write_connection(path)
     try:
-        return t.run(conn, a, day)
+        return visibility.for_agents(conn, t.run(conn, a, day))
     finally:
         conn.close()
 
@@ -719,7 +762,7 @@ def apply(name: str, args: Any, path: Path, day: date) -> dict[str, Any]:
     a = check_args(t, args)
     conn = write_connection(path)
     try:
-        return t.run(conn, a, day)
+        return visibility.for_agents(conn, t.run(conn, a, day))
     finally:
         conn.close()
 

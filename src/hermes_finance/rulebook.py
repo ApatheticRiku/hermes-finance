@@ -21,7 +21,7 @@ import sqlite3
 from typing import Any
 
 from . import classify
-from .db import now
+from .db import account_policy_sql, now
 
 DISMISSED = "rules_dismissed_suggestions"   # settings key: suggestion keys answered "Dismiss"
 MIN_TIMES = 2
@@ -39,9 +39,11 @@ def label(field: str, match_type: str, pattern: str) -> str:
 
 
 def _txns(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-    return conn.execute("""SELECT t.transaction_id, t.name, t.merchant_name, c.source, c.category_id, c.rule_id
-                           FROM transactions t LEFT JOIN classifications c USING (transaction_id)
-                           WHERE t.removed = 0""").fetchall()
+    """What rules are counted and suggested over: never an account left out of the totals. (Saving one still files every
+    transaction it matches, so an account counted again later is already filed.)"""
+    return conn.execute(f"""SELECT t.transaction_id, t.name, t.merchant_name, c.source, c.category_id, c.rule_id
+                            FROM transactions t LEFT JOIN classifications c USING (transaction_id)
+                            WHERE t.removed = 0 AND {account_policy_sql("t")}""").fetchall()
 
 
 def _rule_json(r: sqlite3.Row, matches: int) -> dict[str, Any]:

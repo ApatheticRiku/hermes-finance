@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextvars
 import difflib
 import functools
+import hashlib
 import inspect
 import json
 import logging
@@ -29,7 +30,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any, Callable
 
-from . import classify, config, insights, secretstore, simplefin
+from . import classify, config, insights, secretstore, simplefin, visibility
 from . import sync as bank_sync
 from .db import now
 
@@ -96,7 +97,6 @@ COVERAGE_KEY = "simplefin.coverage_start"
 LAST_SUCCESS_KEY = "simplefin.last_success"
 DAILY_MINUTE_KEY = "simplefin.daily_minute"
 DISCONNECTED_KEY = "simplefin.disconnected"
-DUPLICATES_KEY = "simplefin.duplicate_pairs"
 LAST_ERRORS_KEY = "simplefin.last_errors"
 LAST_RESULT_KEY = "simplefin.last_result"
 STATE_VERSION = 1
@@ -168,6 +168,15 @@ def _accounts(conn: sqlite3.Connection) -> list[sqlite3.Row]:
 
 def item_of(conn_id: str) -> str:
     return f"simplefin:{conn_id}"
+
+
+def bank_item(account: simplefin.Account) -> str:
+    """The item (the bank) an account is listed under: its connection, or the bank it names itself when the provider
+    sends no connections (issue #73). Only the item: account and transaction ids stay on conn_id, so nothing saved
+    under them moves."""
+    if account.conn_id or not account.org_key:
+        return item_of(account.conn_id)
+    return item_of("org-" + hashlib.sha256(account.org_key.encode()).hexdigest()[:16])
 
 
 def account_of(conn_id: str, account_id: str) -> str:
@@ -304,15 +313,7 @@ def _duplicate_of(conn: sqlite3.Connection, account: simplefin.Account, connecti
 
 
 def _duplicate_pairs(conn: sqlite3.Connection) -> list[dict]:
-    pairs = _get(conn, DUPLICATES_KEY, [])
-    return [p for p in pairs if isinstance(p, dict) and p.get("simplefin") and p.get("plaid")]
-
-
-def _save_pairs(conn: sqlite3.Connection, pairs: list[dict]) -> None:
-    if pairs:
-        _set(conn, DUPLICATES_KEY, pairs)
-    else:
-        _del(conn, DUPLICATES_KEY)
+    return visibility.pairs(conn)   # saved with the list they decide: visibility.save_duplicates
 
 
 # --- claim ---------------------------------------------------------------------------------------------
@@ -321,20 +322,35 @@ def _window(start: date, end: date) -> dict[str, str]:
     return {"start": start.isoformat(), "end": end.isoformat()}
 
 
+def _connection_label(payload: simplefin.Payload, account: simplefin.Account) -> str:
+    """The provider's own connection name, the only label that counts as evidence of a Plaid duplicate. A bank an account
+    names itself (`org`) doesn't: every account at that bank carries it, so a second one there with the same balance
+    would start as Skip."""
+    connection = payload.connections.get(account.conn_id)
+    return connection.name if connection else ""
+
+
+def _bank_of(payload: simplefin.Payload, account: simplefin.Account, stored: sqlite3.Row | None) -> tuple[str, str]:
+    """(item id, name) of the bank to list an account under. When an answer names no bank, a stored account stays where
+    it is, as in a sync (_own_bank)."""
+    if stored is not None and not account.conn_id and not account.org_key:
+        return stored["item_id"], stored["institution_name"] or ""
+    return bank_item(account), _connection_label(payload, account) or account.connection_name or ""
+
+
 def _confirm_list(conn: sqlite3.Connection, payload: simplefin.Payload, window: dict[str, str] | None = None) -> dict:
     """What the confirm sheet shows. Guesses are suggestions; nothing is stored until the owner picks every type."""
     existing = {r["account_id"]: r for r in _accounts(conn)}
     items: list[dict] = []
-    by_conn: dict[str, dict] = {}
+    by_bank: dict[str, dict] = {}
     for a in payload.accounts:
-        connection = payload.connections.get(a.conn_id)
-        name = (connection.name if connection else "") or a.connection_name or ""
         stored = existing.get(account_of(a.conn_id, a.id))
+        item_id, name = _bank_of(payload, a, stored)
         if stored is not None:
             kind, subtype, confidence = stored["type"], stored["subtype"], "stored"
         else:
             kind, subtype, confidence = simplefin.guess_type(a.name, a.has_holdings, a.balance_cents, a.available_cents)
-        dup = None if stored is not None else _duplicate_of(conn, a, name)
+        dup = None if stored is not None else _duplicate_of(conn, a, _connection_label(payload, a))
         entry = {
             "key": f"{a.conn_id}:{a.id}",
             "id": a.id, "conn_id": a.conn_id, "connection": name,
@@ -348,9 +364,9 @@ def _confirm_list(conn: sqlite3.Connection, payload: simplefin.Payload, window: 
             "plaid": dup,
         }
         items.append(entry)
-        bank = by_conn.setdefault(a.conn_id, {"conn_id": a.conn_id, "name": name, "accounts": []})
+        bank = by_bank.setdefault(item_id, {"conn_id": a.conn_id, "name": name, "accounts": []})
         bank["accounts"].append(entry)
-    return {"banks": list(by_conn.values()), "counts": {"banks": len(by_conn), "accounts": len(items)},
+    return {"banks": list(by_bank.values()), "counts": {"banks": len(by_bank), "accounts": len(items)},
             "accounts": items, "window": window, "fetched_at": _now()}
 
 
@@ -448,7 +464,9 @@ def pending(conn: sqlite3.Connection) -> dict | None:
 # --- confirm -------------------------------------------------------------------------------------------
 
 def _allocated(conn: sqlite3.Connection) -> set[str]:
-    return set(insights.excluded_accounts(conn))
+    """SimpleFIN's own list of accounts that don't count. The ones the owner hid are another list (visibility.py), so
+    nothing here can count one of those again."""
+    return visibility.duplicates(conn)
 
 
 def _choose(choice: dict | None, account: simplefin.Account) -> tuple[bool, str, str]:
@@ -481,8 +499,7 @@ def _iso(currency: Any) -> str | None:
     return text if re.fullmatch(r"[A-Z]{3}", text) else None
 
 
-def _upsert_item(conn: sqlite3.Connection, conn_id: str, name: str) -> None:
-    item_id = item_of(conn_id)
+def _upsert_item(conn: sqlite3.Connection, item_id: str, name: str) -> None:
     with conn:
         conn.execute(
             """INSERT INTO items (item_id, institution_id, institution_name, access_token, status, products,
@@ -492,6 +509,37 @@ def _upsert_item(conn: sqlite3.Connection, conn_id: str, name: str) -> None:
                    access_token='', status='active', error_code=NULL, error_message=NULL, removed_at=NULL,
                    provider='simplefin'""",
             (item_id, name, _now()))
+
+
+def _move(conn: sqlite3.Connection, account_id: str, item_id: str) -> None:
+    """List a stored account, with every transaction it has, under another bank. No id changes."""
+    with conn:
+        conn.execute("UPDATE accounts SET item_id = ? WHERE account_id = ?", (item_id, account_id))
+        conn.execute("UPDATE transactions SET item_id = ? WHERE account_id = ? AND item_id <> ?",
+                     (item_id, account_id, item_id))
+
+
+def _drop_empty(conn: sqlite3.Connection, item_ids: set[str]) -> None:
+    """Forget a bank row its last account has moved out of. It holds nothing, and a SimpleFIN row is no Plaid slot, so
+    keeping it would only show an empty "SimpleFIN" bank for good."""
+    with conn:
+        conn.executemany(
+            """DELETE FROM items WHERE item_id = ? AND provider = 'simplefin'
+                 AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.item_id = items.item_id)
+                 AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.item_id = items.item_id)""",
+            [(i,) for i in sorted(item_ids)])
+
+
+def _own_bank(conn: sqlite3.Connection, account: simplefin.Account, stored: sqlite3.Row) -> str:
+    """The item a stored account syncs under. One without a connection moves to the bank it names (an install from
+    before #73 has them all under one "SimpleFIN"); when an answer names no bank, it stays where it is."""
+    if account.conn_id or not account.org_key:
+        return stored["item_id"]
+    item_id, name = bank_item(account), account.connection_name or "SimpleFIN"
+    if (item_id, name) != (stored["item_id"], stored["institution_name"]):
+        _upsert_item(conn, item_id, name)
+        _move(conn, stored["account_id"], item_id)
+    return item_id
 
 
 def _upsert_account(conn: sqlite3.Connection, item_id: str, account: simplefin.Account, typ: str,
@@ -532,9 +580,7 @@ def confirm(conn: sqlite3.Connection, choices: dict[str, dict], transport: simpl
             key = f"{account.conn_id}:{account.id}"
             choice = choices[key] if key in choices else choices.get(account.id)
         is_dup = (account_of(account.conn_id, account.id) not in previous
-                  and _duplicate_of(conn, account,
-                                    (payload.connections[account.conn_id].name
-                                     if account.conn_id in payload.connections else "")) is not None)
+                  and _duplicate_of(conn, account, _connection_label(payload, account)) is not None)
         if choice is None:
             if is_dup:
                 continue                                  # a likely Plaid duplicate defaults to Skip
@@ -545,14 +591,14 @@ def confirm(conn: sqlite3.Connection, choices: dict[str, dict], transport: simpl
             if aid in previous:                           # a reconnect that skips a stored account: keep, don't count
                 policy.add(aid)
             continue
-        connection = payload.connections.get(account.conn_id)
-        name = (connection.name if connection else "") or account.connection_name or "SimpleFIN"
-        item_id = item_of(account.conn_id)
-        _upsert_item(conn, account.conn_id, name)
+        item_id, name = _bank_of(payload, account, previous.get(aid))
+        name = name or "SimpleFIN"
+        _upsert_item(conn, item_id, name)
         _upsert_account(conn, item_id, account, typ, subtype)
+        _move(conn, aid, item_id)                         # a reconnect: its older transactions follow it
         touched_items[item_id] = name
         added += 1
-        plaid = _duplicate_of(conn, account, name)
+        plaid = _duplicate_of(conn, account, _connection_label(payload, account))
         pair = next((p for p in pairs if p["simplefin"] == aid), None)
         if pair is not None and pair.get("picked"):
             # a reconnect keeps the owner's earlier pick instead of excluding the copy again
@@ -576,10 +622,10 @@ def confirm(conn: sqlite3.Connection, choices: dict[str, dict], transport: simpl
             policy.discard(aid)
     if not added:
         raise SimpleFinRefused("Add at least one account, or close this and paste a new setup token later.")
-    insights.save_excluded_accounts(conn, sorted(policy))
-    _save_pairs(conn, pairs)
+    visibility.save_duplicates(conn, policy, pairs)
     _del(conn, PENDING_KEY)
     _set(conn, DISCONNECTED_KEY, None)
+    _drop_empty(conn, {r["item_id"] for r in previous.values()} - set(touched_items))
     seen: set[str] = set()                                # one run: its windows count each transaction once
     result = import_window(conn, payload, state.get("window") or _window(_today() - timedelta(days=CHUNK_DAYS),
                                                                        _today()), today or _today(), seen)
@@ -653,14 +699,18 @@ def import_window(conn: sqlite3.Connection, payload: simplefin.Payload, window: 
     accounts = {r["account_id"]: r for r in _accounts(conn)}
     added = modified = 0
     earliest: str | None = None
+    left: set[str] = set()                                # the bank rows an account moved out of
     for account in payload.accounts:
         aid = account_of(account.conn_id, account.id)
         stored = accounts.get(aid)
         if stored is None or stored["item_removed"]:
             continue                                      # never import an account the owner didn't confirm
+        item_id = _own_bank(conn, account, stored)
+        if item_id != item_of(account.conn_id) and not account.conn_id:
+            left |= {stored["item_id"], item_of("")} - {item_id}
         typ = stored["type"] or "other"
         if balances:
-            _upsert_account(conn, stored["item_id"], account, typ, stored["subtype"])
+            _upsert_account(conn, item_id, account, typ, stored["subtype"])
         for t in account.transactions:
             if earliest is None or t.date < earliest:
                 earliest = t.date
@@ -691,7 +741,7 @@ def import_window(conn: sqlite3.Connection, payload: simplefin.Payload, window: 
                            iso_currency=excluded.iso_currency, pending=excluded.pending,
                            pfc_primary=excluded.pfc_primary, pfc_detailed=excluded.pfc_detailed,
                            raw_json=excluded.raw_json, removed=?, updated_at=excluded.updated_at""",
-                    (tid, aid, stored["item_id"], t.date, t.description,
+                    (tid, aid, item_id, t.date, t.description,
                      (t.raw.get("payee") or t.description or None), amount,
                      _iso(account.currency), int(t.pending), *classify.inflow_hint(t.description, typ, amount),
                      json.dumps(t.raw, sort_keys=True), ts, ts,
@@ -709,9 +759,10 @@ def import_window(conn: sqlite3.Connection, payload: simplefin.Payload, window: 
         if not balances:
             continue
         try:
-            bank_sync.snapshot_balances(conn, stored["item_id"])
+            bank_sync.snapshot_balances(conn, item_id)
         except sqlite3.Error:
-            log.exception("SimpleFIN balance snapshot failed for %s", stored["item_id"])
+            log.exception("SimpleFIN balance snapshot failed for %s", item_id)
+    _drop_empty(conn, left)
     matched = reconcile_pending(conn, today, payload=payload, window=window)
     # coverage is what was actually returned, never a window that came back empty
     if earliest is not None:
@@ -1160,7 +1211,7 @@ def status(conn: sqlite3.Connection, today: date | None = None) -> dict[str, Any
     pairs = _duplicate_pairs(conn)
     live_ids = {a["account_id"] for a in live_accounts}
     need_review = [p for p in pairs if not p.get("picked") and p["simplefin"] in live_ids]
-    policy = _allocated(conn)
+    policy = set(insights.excluded_accounts(conn))        # left out for either reason
     state = _state_of(conn)
     errors = _get(conn, LAST_ERRORS_KEY, [])
     disconnected = _get(conn, DISCONNECTED_KEY)
@@ -1215,8 +1266,7 @@ def disconnect(conn: sqlite3.Connection) -> dict[str, Any]:
             policy.discard(pair["plaid"])
         elif pair.get("picked") == "not_duplicate":
             policy.discard(pair["plaid"])                 # the SimpleFIN copy stays out until a reconnect confirms it
-    _save_pairs(conn, pairs)
-    insights.save_excluded_accounts(conn, sorted(policy))
+    visibility.save_duplicates(conn, policy, pairs)
     with conn:
         conn.execute("UPDATE items SET removed_at = ?, status = 'error', error_code = 'SIMPLEFIN_DISCONNECTED', "
                      "error_message = 'Removed on this computer.' WHERE provider = ? AND removed_at IS NULL",
@@ -1255,6 +1305,5 @@ def pick_duplicate_source(conn: sqlite3.Connection, simplefin_account_id: str, p
             policy.discard(simplefin_account_id)
             policy.discard(plaid_account_id)
     pair["picked"] = choice                               # kept: a reconnect honours it and it leaves the review list
-    _save_pairs(conn, pairs)
-    insights.save_excluded_accounts(conn, sorted(policy))
+    visibility.save_duplicates(conn, policy, pairs)
     return status(conn)

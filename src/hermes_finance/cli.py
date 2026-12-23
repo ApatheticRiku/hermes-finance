@@ -13,7 +13,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from . import ai, api, classify, config, db, enablebanking, insights, logos, manual, photos, reads, redact, report, reports, simplefin, simplefin_sync, syncnow, usage, valuation
+from . import ai, api, classify, config, db, enablebanking, insights, logos, manual, photos, reads, redact, report, reports, simplefin, simplefin_sync, syncnow, usage, valuation, visibility
 from .plaid import PlaidClient
 from .sync import sync_all
 
@@ -949,19 +949,19 @@ def cmd_account_policy(args) -> int:
             return 2
     conn = db.connect()
     try:
-        current = insights.excluded_accounts(conn)
         changed = bool(args.clear or args.import_file or exclude or include)
         if changed:
-            new = [] if args.clear else list(imported if imported is not None else current)
-            new = [x for x in new if x not in include]
-            for x in exclude:
-                if x not in new:
-                    new.append(x)
-            insights.save_excluded_accounts(conn, new)
+            if args.clear or imported is not None:
+                insights.save_excluded_accounts(conn, imported or [])
+            visibility.change(conn, hide=exclude, unhide=include)
         saved = insights.excluded_accounts(conn)
         pol = insights.account_policy_status(conn)
+        kept = [x for x in saved if visibility.state(conn).get(x) == "duplicate"] if args.clear or include else []
     finally:
         conn.close()
+    if kept:   # said on stderr: the output keeps its shape
+        emit(f"note: {len(kept)} duplicate SimpleFIN account{'s stay' if len(kept) != 1 else ' stays'} left out; choose which "
+             "copy counts on the Accounts page", sys.stderr)
     payload = {"excluded_accounts": saved, "unresolved": pol["unresolved"], "count": len(saved),
                "resolved_count": pol["resolved_count"], "coverage": pol["coverage"]}
     if args.json:
@@ -980,6 +980,47 @@ def cmd_account_policy(args) -> int:
     for x in pol["unresolved"]:
         emit(f"  unresolved: {x}")
     return 0
+
+
+def cmd_accounts(args) -> int:
+    """`finance accounts`: which accounts count, and how many don't (finance_account_visibility's answer)."""
+    return _read(args, lambda conn, today: visibility.agent_payload(conn), visibility.summary_text)
+
+
+def cmd_accounts_visibility(args) -> int:
+    return _read(args, lambda conn, today: visibility.payload(conn), visibility.text)
+
+
+def _accounts_change(args, hide: bool) -> int:
+    """finance accounts hide / unhide: all of the accounts named, or none (exit 2)."""
+    conn = db.connect()
+    try:
+        found = [visibility.resolve(conn, x) for x in args.account]
+        stuck = [a for a in found if a["state"] == "duplicate"]
+        if stuck:
+            raise visibility.VisibilityError(f"{stuck[0]['name'] or stuck[0]['id']} is a duplicate copy that already doesn't "
+                                             "count; choose which copy counts on the Accounts page")
+        ids = [a["id"] for a in found]
+        changed = visibility.change(conn, hide=ids if hide else (), unhide=() if hide else ids)
+        payload = {"changed": changed, **visibility.payload(conn)}
+    except visibility.VisibilityError as e:
+        emit(f"error: {e}", sys.stderr)
+        return 2
+    finally:
+        conn.close()
+    if args.json:
+        emit_json(payload)
+    else:
+        emit(("Saved. " if changed else "Nothing to change. ") + visibility.text(payload))
+    return 0
+
+
+def cmd_accounts_hide(args) -> int:
+    return _accounts_change(args, True)
+
+
+def cmd_accounts_unhide(args) -> int:
+    return _accounts_change(args, False)
 
 
 def cmd_bills(args) -> int:
@@ -1193,10 +1234,32 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true", help="print the JSON described below")
     s.set_defaults(func=cmd_networth_custom)
 
+    s = sub.add_parser("accounts", help="which accounts count in totals; hide one everywhere, or count it again",
+                       description="Which accounts count. A hidden account leaves every total, report and agent answer. It "
+                                   "keeps syncing and nothing is deleted. Without a command: the accounts that count, and "
+                                   "how many don't.",
+                       epilog="ACCOUNT is an account's last digits, its name, part of its name, or its id. Custom net "
+                              "worth has its own selection (`finance networth-custom`).")
+    s.add_argument("--json", action="store_true", help="print the JSON described below")
+    s.set_defaults(func=cmd_accounts)
+    acc = s.add_subparsers(dest="accounts_command", metavar="COMMAND")
+    v = acc.add_parser("visibility", help="every account: counted, hidden everywhere, or a duplicate copy",
+                       description="Every current account with its id and whether it counts (read-only).")
+    v.add_argument("--json", action="store_true", help="print JSON")
+    v.set_defaults(func=cmd_accounts_visibility)
+    for name, func, help_ in (("hide", cmd_accounts_hide, "leave accounts out of every total, report and agent answer"),
+                              ("unhide", cmd_accounts_unhide, "count hidden accounts again")):
+        v = acc.add_parser(name, help=help_, description=help_[0].upper() + help_[1:] + ".")
+        v.add_argument("account", nargs="+", metavar="ACCOUNT", help="last digits, a name, part of one, or an id")
+        v.add_argument("--json", action="store_true", help="print the result as JSON")
+        v.set_defaults(func=func)
+
     s = sub.add_parser("account-policy", help="list or change the accounts left out of every read",
                        description="List or change the account policy: the accounts left out of spending, holdings, "
                                    "net worth and every other read. Stored separately from Custom net worth's selection.",
-                       epilog="An id is a Plaid account_id, or manual:<id>. An id that is not a current account is kept "
+                       epilog="This is the list `finance accounts hide` changes. A SimpleFIN duplicate is listed too, but only "
+                              "your answer on the Accounts page can count it again.\n"
+                              "An id is a Plaid account_id, or manual:<id>. An id that is not a current account is kept "
                               "(a bank can be temporarily removed) and reported as unresolved.",
                        formatter_class=argparse.RawDescriptionHelpFormatter)
     s.add_argument("--exclude", action="append", nargs="+", metavar="ID", help="leave these accounts out (repeatable)")
@@ -1587,7 +1650,7 @@ MCP_EPILOG = """Serves the finance_* tools over the Model Context Protocol on st
 (Claude Desktop, Cursor, Codex, ...). The same tools as the Hermes plugin and the same numbers as `finance <command>
 --json`: finance_spend, finance_budget_status, finance_transactions, finance_networth, finance_bills, finance_loans,
 finance_holdings, finance_cashflow, finance_reports_spending, finance_reports_cashflow, finance_reports_forecast,
-finance_status, finance_goals, finance_rules, finance_categories. Read-only (the
+finance_status, finance_goals, finance_rules, finance_categories, finance_account_visibility. Read-only (the
 database is opened read-only; never calls Plaid).
 `finance serve` also serves them over streamable HTTP at /mcp, behind its access gate.
 
@@ -1595,8 +1658,8 @@ finance_sync syncs the banks now (Plaid, one sync a minute per bank) and says wh
 first asks the banks for fresh data, only if Settings allows it, and on a paid Plaid plan as a pending action.
 
 The write tools (finance_set_category, finance_add_rule, finance_set_cap, finance_track_bill,
-finance_create_category, finance_update_category, finance_delete_category) are listed only after
-`finance mcp allow-writes on`, and even then a call changes nothing: it is saved as a pending action for you to
+finance_create_category, finance_update_category, finance_delete_category,
+finance_set_account_visibility) are listed only after `finance mcp allow-writes on`, and even then a call changes nothing: it is saved as a pending action for you to
 decide (Settings -> Connect other agents -> Approve / Decline). Needs the optional extra: uv sync --extra mcp"""
 
 

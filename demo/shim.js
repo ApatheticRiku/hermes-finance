@@ -113,7 +113,7 @@
       days: start && end ? Math.round((Date.parse(end) - Date.parse(start)) / 864e5) + 1 : null};
   }
   async function transactions(p) {
-    const allowed = new Set(['month', 'since', 'until', 'q', 'bank', 'kind', 'category', 'group', 'tag', 'uncategorized', 'sort', 'limit', 'offset', 'facets', 'source']);
+    const allowed = new Set(['month', 'since', 'until', 'q', 'bank', 'account', 'kind', 'category', 'group', 'tag', 'uncategorized', 'sort', 'limit', 'offset', 'facets', 'source']);
     if ([...p.keys()].some((k) => !allowed.has(k))) fail(404, 'Unknown demo query');
     const data = await load('transactions'), c = await core();
     const per = period(p, c.meta.today), kind = p.get('kind') || 'all', sort = p.get('sort') || 'date_desc';
@@ -126,6 +126,9 @@
     const source = p.get('source'), sources = data.income_sources || {};
     if (source && !['paychecks', 'interest_tax_refunds', 'other'].includes(source)) fail(400, 'source must be one of paychecks, interest_tax_refunds, other');
     const groupOf = data.groups;
+    const ids = p.getAll('account'), of = data.account_of || {};
+    if (ids.some((x) => !data.accounts.some((a) => a.id === x))) fail(400, 'account must be a current account');
+    const owned = (r) => !ids.length || ids.includes(of[r.transaction_id]);
     const lines = (r) => r.split || [{category: r.category, amount: r.amount}];
     const pickedLine = (l) => cats.includes(l.category) || groups.includes(groupOf[l.category]);
     const picked = (r) => (!(cats.length || groups.length || truth(p.get('uncategorized'))) ||
@@ -133,7 +136,7 @@
     const tagged = (r) => !tags.length || r.tags.some((t) => tags.includes(t.toLowerCase()));
     const base = data.rows.filter((r) => (!per.start || r.date >= per.start) && (!per.end || r.date <= per.end) &&
       (!bank || r.institution_name === bank) && (!source || (r.is_income && sources[r.transaction_id] === source)) && (!q || [r.merchant_name, r.name, r.note, r.tags.join(' ')].some((s) => (s || '').toLowerCase().includes(q))));
-    const matched = base.filter((r) => picked(r) && tagged(r));
+    const matched = base.filter((r) => picked(r) && tagged(r) && owned(r));
     const counts = Object.fromEntries(Object.entries(kinds).map(([k, fn]) => [k, matched.filter(fn).length]));
     const selected = matched.filter(kinds[kind]), byId = new Map(selected.map((r) => [r.transaction_id, r]));
     const rows = data.orders[sort].filter((id) => byId.has(id)).slice(offset, offset + limit).map((id) => byId.get(id));
@@ -154,14 +157,16 @@
       days: Object.fromEntries([...new Set(rows.map((r) => r.date))].sort().map((d) => [d, days[d]])), months,
       period: per, coverage_month: data.coverage_month};
     if (truth(p.get('facets'))) {
-      const fc = base.filter((r) => kinds[kind](r) && tagged(r)), ft = base.filter((r) => kinds[kind](r) && picked(r));
+      const fc = base.filter((r) => kinds[kind](r) && tagged(r) && owned(r)), ft = base.filter((r) => kinds[kind](r) && picked(r) && owned(r));
+      const fa = base.filter((r) => kinds[kind](r) && tagged(r) && picked(r));
       const categoryCounts = {}, groupCounts = {};
       for (const r of fc) {
         for (const cat of new Set(lines(r).map((l) => l.category))) categoryCounts[cat] = (categoryCounts[cat] || 0) + 1;
         for (const group of new Set(lines(r).map((l) => groupOf[l.category]).filter(Boolean))) groupCounts[group] = (groupCounts[group] || 0) + 1;
       }
       out.facets = {categories: categoryCounts, groups: groupCounts, uncategorized: fc.filter((r) => r.uncategorized).length,
-        tags: data.tags.map((t) => ({name: t.name, count: ft.filter((r) => r.tags.includes(t.name)).length}))};
+        tags: data.tags.map((t) => ({name: t.name, count: ft.filter((r) => r.tags.includes(t.name)).length})),
+        accounts: data.accounts.map((a) => ({...a, count: fa.filter((r) => of[r.transaction_id] === a.id).length}))};
     }
     return out;
   }
