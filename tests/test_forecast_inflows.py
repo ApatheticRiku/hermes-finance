@@ -229,6 +229,34 @@ def test_competing_credits_use_the_established_amount_after_a_pay_cut(books, cre
     assert (source["last_date"], source.get("payday_needs_review"), source["count"]) == (last_date, review, 11 + bool(last_day))
 
 
+@pytest.mark.parametrize("step", [7, 14])
+@pytest.mark.parametrize("extra", [900, 1300])
+@pytest.mark.parametrize("last_amount", [1000, 1300])
+def test_an_uncontested_check_confirms_repeated_on_date_amounts(books, step, extra, last_amount):
+    payday = date(2026, 12, 4)
+    key = _payroll(books, [1300] * 9 + [1000, 1000, last_amount], first=payday - timedelta(days=11 * step), step=step)
+    for i in (1, 2):
+        day = (payday - timedelta(days=i * step)).isoformat()
+        _txn(books, f"extra_{i}", day, -extra, "Example Payroll", "wages")
+    if extra == 900:
+        unresolved = payday - timedelta(days=step)
+        before = next(s for s in reports.detected_paychecks(books, unresolved)["sources"] if s["key"] == key)
+        assert (before["amount"], before.get("payday_needs_review")) == (1300, unresolved.isoformat())
+    result = reports.forecast(books, date(2026, 12, 7), 30, paychecks={key: "add"})
+    dates = [(payday + timedelta(days=i * step)).isoformat() for i in range(1, 29 // step + 1)]
+    assert _events(result, "paycheck") == [(day, last_amount) for day in dates]
+    assert result["expected"]["in"] == len(dates) * last_amount
+    source = next(s for s in result["paychecks"]["detected"] if s["key"] == key)
+    assert (source["last_date"], source.get("payday_needs_review")) == (payday.isoformat(), None)
+    following = payday + timedelta(days=step)
+    _txn(books, "next_pay", following.isoformat(), -1000, "Example Payroll", "wages")
+    _txn(books, "next_extra", following.isoformat(), -1300, "Example Payroll", "wages")
+    after = next(s for s in reports.detected_paychecks(books, following)["sources"] if s["key"] == key)
+    assert (after["amount"], after["last_date"], after.get("payday_needs_review")) == (
+        last_amount, following.isoformat(), None,
+    )
+
+
 @pytest.mark.parametrize("nov", ["2026-11-27", "2026-11-30"])
 @pytest.mark.parametrize("day", ["2026-12-30", "2026-12-31"])
 def test_competing_month_end_credits_keep_the_calendar_anchor(books, nov, day):

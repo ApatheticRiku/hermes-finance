@@ -828,6 +828,7 @@ def _reconcile_paychecks(
 ) -> tuple[list[tuple[date, float, date]], set[date], int | None]:
     """Return accepted checks (posted date, amount, scheduled payday), disputes and the calendar anchor."""
     disputed: set[date] = set()
+    same_day_contests: dict[date, list[float]] = {}
     days = sorted({d for d, _ in core})
     monthly = cadence in billcal.STEP_MONTHS
     calendar_confirmed = monthly and anchor is not None and anchor == insights._month_anchor(days)
@@ -887,11 +888,25 @@ def _reconcile_paychecks(
                 plausible.extend((posted, a, due) for a in by_day.get(posted, ())
                                  if (posted, a) in core_credits or insights._stable([typical, typical, a]))
                 posted += day_step
+            on_date = [p for p in plausible if p[0] == due]
+            provisional = shifted and not last_anchored or monthly and not calendar_confirmed
+            if len(on_date) == len(plausible) > 1:
+                same_day_contests[due] = [a for _, a, _ in on_date]
+            elif len(plausible) == 1 and on_date and (in_core or not provisional) and same_day_contests:
+                # One clean payday can break a tie if the same amount was present in both prior cycles.
+                _, amount, _ = on_date[0]
+                prior_slots = [billcal._cycle(due, cadence, k, phase or due.day) for k in (-1, -2)]
+                if all(same_day_contests[d].count(amount) == 1 if d in same_day_contests
+                       else (d, amount, d) in accepted.get(d, ()) for d in prior_slots):
+                    for d in prior_slots:
+                        if d in same_day_contests:
+                            accepted[d] = [(d, amount, d)]
+                            disputed.discard(d)
+                            del same_day_contests[d]
             if in_core and len(plausible) < 2:
                 next_slot = due
                 break
             # A shifted receipt needs on-date evidence before its slot can justify restoring a lone credit.
-            provisional = shifted and not last_anchored or monthly and not calendar_confirmed
             if not in_core and provisional and len(plausible) < 2:
                 due = _next_payday(due, cadence, phase)
                 continue
@@ -902,7 +917,7 @@ def _reconcile_paychecks(
                 next_slot = due
                 break
             trusted = len(usual_checks) == 1 and prior.count(typical) >= 2
-            candidates = usual_checks if trusted else [p for p in plausible if p[0] == due] or plausible
+            candidates = usual_checks if trusted else on_date or plausible
             if in_core:
                 while remaining and remaining[0] <= end:
                     del accepted[remaining.popleft()]

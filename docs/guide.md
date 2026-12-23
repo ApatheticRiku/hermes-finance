@@ -706,7 +706,8 @@ The Reports pages are drawn from one module, `src/hermes_finance/reports.py`, on
   or up to one business day early or late can count as a paycheck without moving future paydays. Forecast estimates
   the amount from the median of the last three checks, so an isolated short check need not lower future pay and a
   sustained change can update it. When credits compete, Forecast looks for one deposit matching the usual paycheck
-  amount or, failing that, a sole on-date candidate. A resolved deposit keeps the scheduled payday even if it posted
+  amount or, failing that, a sole on-date candidate. An uncontested payday can confirm an amount also seen on the
+  previous two paydays. A resolved deposit keeps the scheduled payday even if it posted
   early or late. If neither stands out or an unusually large payment might include regular pay, Forecast flags that
   cycle without projecting another deposit or hiding later paydays. If a flagged paycheck is still due, use **Add
   planned inflow** to include it. Use the same control
